@@ -1816,6 +1816,11 @@ fn load_model_omlx(
         acquire_reserve: None,
         dspark: None,
         dflash2: None,
+        default_verify_cost: if ctx.matrix_units() {
+            crate::dflash2::VerifyCost::INKLING
+        } else {
+            crate::dflash2::VerifyCost::INKLING_NO_MU
+        },
         drafts: 0,
         vision: None,
         expert_cache: None,
@@ -2132,6 +2137,11 @@ fn load_model_tm(
         acquire_reserve: None,
         dspark: None,
         dflash2: None,
+        default_verify_cost: if ctx.matrix_units() {
+            crate::dflash2::VerifyCost::INKLING
+        } else {
+            crate::dflash2::VerifyCost::INKLING_NO_MU
+        },
         drafts: 0,
         vision: None,
         expert_cache: None,

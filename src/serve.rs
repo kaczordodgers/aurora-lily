@@ -1609,12 +1609,13 @@ impl<M: LanguageModel> Engine<M> {
         };
         let checkpointer: &mut dyn DecodeCheckpointer<M::State> = decode_checkpoints;
         let decode_started = Instant::now();
-        let generation = generator.generate_checkpointed(
+        let generation = generator.generate_checkpointed_with_history(
             ctx,
             model,
             &mut session.state,
             scratch,
             &p.prompt[n - 1..],
+            &p.prompt,
             &options,
             Some(checkpointer),
             &mut |token| {

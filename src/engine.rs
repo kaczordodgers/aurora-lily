@@ -1501,6 +1501,23 @@ pub trait Speculation: ModelState {
         false
     }
 
+    /// Whether a self-gating drafter should fall back to plain one-row
+    /// verification steps when rolling acceptance drops below its break-even
+    /// threshold, with periodic re-probes. Opt-in so backends whose plain
+    /// steps cannot preserve drafter or tree state remain untouched.
+    fn plain_decode_fallback(&self, _state: &Self::State) -> bool {
+        false
+    }
+
+    /// Whether [`crate::generate`] should skip the neural draft pass
+    /// (`propose = false` in [`Self::finish_speculation`]) when `ContextCopy`
+    /// already has an exact suffix match ready for the next step. Opt-in so
+    /// tree or MTP drafters that lose state or pay an extra pass stay
+    /// untouched.
+    fn skips_neural_draft_on_copy(&self, _state: &Self::State) -> bool {
+        false
+    }
+
     /// Writes point-mass (`q(d) = 1.0`) distributions for `drafts` into
     /// `scratch` before [`Self::verify`] checks external (`ContextCopy`)
     /// proposals under a non-greedy sampler.

@@ -13,7 +13,7 @@ use crate::dflash2::VerifyCost;
 pub(crate) const SELF_GATE_ENV: &str = "LILY_DFLASH2_SELF_GATE";
 
 /// `LILY_VERIFY_COST=first,marginal`: the verify cost curve DFlash2's
-/// confidence gate uses instead of [`VerifyCost::INKLING`] or a tuned one.
+/// confidence gate uses instead of the model's default curve or a tuned one.
 pub(crate) const VERIFY_COST_ENV: &str = "LILY_VERIFY_COST";
 
 /// A value of [`SELF_GATE_ENV`]: `Some(on)` for a recognised setting.
@@ -50,12 +50,13 @@ pub(crate) fn self_gate_env() -> Option<bool> {
 /// generator drafts at its maximum depth instead of `AdaptiveDepth`'s.
 ///
 /// The gate prices each extra proposal with a fixed [`VerifyCost`] measured
-/// with every expert resident. When routed experts stream from SSD or a
-/// memory limit caps their slab, a wider verify also touches more experts
-/// that may miss, and the fixed curve keeps the depth at its maximum however
-/// slow those steps get. `AdaptiveDepth` then sets the depth from measured
-/// step times, with the gate still trimming proposals below it. `overridden`
-/// is [`SELF_GATE_ENV`]; the draft gate itself (`LILY_DRAFT_GATE`) must be on.
+/// with every expert resident. When routed experts stream from SSD, a wider
+/// verify also touches more experts that may miss, and the fixed curve keeps
+/// the depth at its maximum however slow those steps get. `AdaptiveDepth` then
+/// sets the depth from measured step times, with the gate still trimming
+/// proposals below it. 100%-resident loads under `--memory-limit-gb` stay on
+/// DFlash2 self-gating. `overridden` is [`SELF_GATE_ENV`]; the draft gate
+/// itself (`LILY_DRAFT_GATE`) must be on.
 pub(crate) fn dflash2_self_gates(
     use_dflash2: bool,
     draft_gate: bool,
@@ -93,13 +94,21 @@ pub(crate) fn verify_cost_env() -> Option<VerifyCost> {
 
 /// The cost curve DFlash2's gate uses, or `None` with the gate off. An
 /// explicit `overridden` curve wins over a tuned one (`tuned`), which wins
-/// over [`VerifyCost::INKLING`].
+/// over `default`.
 pub(crate) fn proposal_gate(
     draft_gate: bool,
     overridden: Option<VerifyCost>,
     tuned: Option<VerifyCost>,
+    default: VerifyCost,
 ) -> Option<VerifyCost> {
-    draft_gate.then(|| overridden.or(tuned).unwrap_or(VerifyCost::INKLING))
+    draft_gate.then(|| overridden.or(tuned).unwrap_or(default))
+}
+
+/// Verify-row capacity shared by `VerifyScratch` and `DFlash2Scratch::aux_verify`
+/// so a `ContextCopy` burst up to `verify_max_drafts` fits even when
+/// `--mtp-drafts` is smaller.
+pub(crate) fn verify_rows(verify_max_drafts: usize, max_rows: usize) -> usize {
+    (1 + verify_max_drafts).clamp(1, max_rows)
 }
 
 #[cfg(target_os = "linux")]

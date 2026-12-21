@@ -28,8 +28,8 @@ use crate::chat::Conversation;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, ScratchApi};
 use crate::kernels::sample::{SamplingParams, samples};
 use crate::spec::control::{
-    AdaptiveDepth, ContextCopy, NARROW_COPY, VerifiedPrefix, context_copy_env,
-    trace_spec_env, verified_prefix,
+    AdaptiveDepth, ContextCopy, NARROW_COPY, PlainDecodeFallback, VerifiedPrefix,
+    adaptive_depth_env, context_copy_env, trace_spec_env, verified_prefix,
 };
 
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
@@ -329,10 +329,44 @@ pub fn speculate_with_prompt<M: LanguageModel>(
 /// this request. The corresponding GPU distributions travel with its sampler.
 struct Speculation {
     adaptive: AdaptiveDepth,
+    plain_fallback: PlainDecodeFallback,
     copy_drafter: ContextCopy,
     proposals: Vec<u32>,
     used_copy: bool,
     proposals_self_gated: bool,
+}
+
+/// Target neural draft depth for the next speculative step: `0` while a
+/// self-gating drafter is in [`PlainDecodeFallback`] cooldown, `max_k` when
+/// self-gating is active, or `adaptive.depth()` otherwise.
+fn spec_target_k(
+    self_gated: bool,
+    max_k: usize,
+    adaptive: &AdaptiveDepth,
+    plain_fallback: &PlainDecodeFallback,
+) -> usize {
+    if self_gated {
+        if plain_fallback.is_plain() { 0 } else { max_k }
+    } else {
+        adaptive.depth()
+    }
+}
+
+/// Checks whether `ContextCopy` has an exact suffix match ready for the next
+/// step so an opt-in model can skip the neural draft pass (`propose = false`)
+/// and verify the zero-compute copy drafts directly, capped to
+/// `max_copy.min(allowance)`.
+fn copy_suffix_bypass(
+    copy_drafter: &ContextCopy,
+    max_copy: usize,
+    allowance: usize,
+    checkpoint: bool,
+) -> Option<Vec<u32>> {
+    let limit = max_copy.min(allowance);
+    if checkpoint || limit == 0 {
+        return None;
+    }
+    copy_drafter.propose_suffix(limit).map(|(toks, _)| toks)
 }
 
 /// The callback can ask to rotate sessions without terminating a partially
@@ -446,6 +480,7 @@ fn speculate_checkpointed<M: LanguageModel>(
     let (mut drafted, mut accepted) = (0usize, 0usize);
     let Speculation {
         mut adaptive,
+        mut plain_fallback,
         mut copy_drafter,
         mut proposals,
         mut used_copy,
@@ -456,6 +491,9 @@ fn speculate_checkpointed<M: LanguageModel>(
         let adaptive = AdaptiveDepth::from_env(max_k)
             .with_plain_steps(model.verifies_plain_steps())
             .with_serial_ramp(model.serial_draft_ramp());
+        let plain_fallback = PlainDecodeFallback::new(
+            model.plain_decode_fallback(state) && adaptive_depth_env(),
+        );
         let allow_copy =
             context_copy_env() && (greedy || model.supports_sampled_copy());
         let wide_copy = max_copy > NARROW_COPY;
@@ -465,8 +503,10 @@ fn speculate_checkpointed<M: LanguageModel>(
         }
         copy_drafter.ingest(tokens);
         let proposals_self_gated = model.self_gating_drafts(state, max_k);
-        let init_k = if proposals_self_gated { max_k } else { adaptive.depth() };
-        let init_k = init_k.min(budget.allowance(tokens.len()));
+        let init_allowance = budget.allowance(tokens.len());
+        let init_k =
+            spec_target_k(proposals_self_gated, max_k, &adaptive, &plain_fallback)
+                .min(init_allowance);
         let mtp_init = model.draft_initial_tree(
             ctx,
             state,
@@ -479,12 +519,13 @@ fn speculate_checkpointed<M: LanguageModel>(
         let (proposals, used_copy) = copy_drafter.merge_with_alpha(
             &mtp_init,
             init_k,
-            max_copy,
+            max_copy.min(init_allowance),
             adaptive.alpha(),
             greedy,
         );
         Speculation {
             adaptive,
+            plain_fallback,
             copy_drafter,
             proposals,
             used_copy,
@@ -497,6 +538,7 @@ fn speculate_checkpointed<M: LanguageModel>(
         {
             turn.continuation.set(Some(Speculation {
                 adaptive,
+                plain_fallback,
                 copy_drafter,
                 proposals,
                 used_copy,
@@ -517,13 +559,11 @@ fn speculate_checkpointed<M: LanguageModel>(
         let next_self_gated = model.self_gating_drafts(state, max_k);
         let next_k = if used_copy && copy_drafter.in_verbatim_streak() {
             0
-        } else if next_self_gated {
-            max_k
         } else {
-            adaptive.depth()
+            spec_target_k(next_self_gated, max_k, &adaptive, &plain_fallback)
         };
         let next_k = next_k.min(budget.queued_allowance(step0));
-        let tree_res = if !used_copy {
+        let tree_res = if !used_copy && !proposals.is_empty() {
             model.verify_tree(
                 ctx, state, scratch, pending, &proposals, params, step0, next_k,
             )?
@@ -618,21 +658,27 @@ fn speculate_checkpointed<M: LanguageModel>(
             copy_drafter.ingest(&group);
             let last = *tokens.last().expect("an inserted group is never empty");
             proposals_self_gated = model.self_gating_drafts(state, max_k);
-            let k = if proposals_self_gated { max_k } else { adaptive.depth() };
-            let k = k.min(budget.allowance(tokens.len()));
-            let mtp = model.draft_initial_tree(
-                ctx,
-                state,
-                scratch,
-                last,
-                k,
-                params,
-                tokens.len(),
-            )?;
+            let group_allowance = budget.allowance(tokens.len());
+            let k =
+                spec_target_k(proposals_self_gated, max_k, &adaptive, &plain_fallback)
+                    .min(group_allowance);
+            let mtp = if k == 0 {
+                Vec::new()
+            } else {
+                model.draft_initial_tree(
+                    ctx,
+                    state,
+                    scratch,
+                    last,
+                    k,
+                    params,
+                    tokens.len(),
+                )?
+            };
             (proposals, used_copy) = copy_drafter.merge_with_alpha(
                 &mtp,
                 k,
-                max_copy,
+                max_copy.min(group_allowance),
                 adaptive.alpha(),
                 greedy,
             );
@@ -656,12 +702,30 @@ fn speculate_checkpointed<M: LanguageModel>(
                 // With only the final pending input left, finish rollback
                 // and catch-up but skip proposal readback and verify-ahead.
                 let allowance = budget.allowance(tokens.len());
+                // Update plain-decode fallback before `finish_speculation` so
+                // entering cooldown skips the next neural draft pass right away.
+                if !used_copy && proposals_self_gated {
+                    plain_fallback.observe(verified, kept, false);
+                }
+                let copy_limit = max_copy.min(allowance);
+                // When an opt-in drafter has a verbatim ContextCopy match ready
+                // in the updated history, bypass its neural draft pass while
+                // still finishing rollback and drafter context catch-up.
+                let copy_bypass = if model.skips_neural_draft_on_copy(state) {
+                    copy_suffix_bypass(&copy_drafter, max_copy, allowance, checkpoint)
+                } else {
+                    None
+                };
+                let drafted_for_next = !checkpoint
+                    && allowance > 0
+                    && copy_bypass.is_none()
+                    && !(next_self_gated && plain_fallback.is_plain());
                 let mtp = model.finish_speculation(
                     ctx,
                     state,
                     scratch,
                     kept,
-                    !checkpoint && allowance > 0,
+                    drafted_for_next,
                     draft,
                 )?;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
@@ -682,9 +746,11 @@ fn speculate_checkpointed<M: LanguageModel>(
                     if checkpoint { proposals_self_gated } else { next_self_gated };
                 if was_self_gated && !now_self_gated {
                     adaptive.reset_for_drafter_switch();
+                    plain_fallback.reset();
                 }
-                let target_k = if now_self_gated { max_k } else { adaptive.depth() };
-                let target_k = target_k.min(allowance);
+                let target_k =
+                    spec_target_k(now_self_gated, max_k, &adaptive, &plain_fallback)
+                        .min(allowance);
                 if checkpoint {
                     ensure!(
                         state.pos() == rest,
@@ -694,34 +760,47 @@ fn speculate_checkpointed<M: LanguageModel>(
                     if let Some(c) = checkpoints.as_mut() {
                         c.take(ctx, &*state)?;
                     }
+                } else if let Some(copy_toks) = copy_bypass {
+                    proposals = copy_toks;
+                    used_copy = true;
+                    proposals_self_gated = now_self_gated;
+                    continue;
                 } else {
                     (proposals, used_copy) = copy_drafter.merge_with_alpha(
                         &mtp,
                         target_k,
-                        max_copy,
+                        copy_limit,
                         adaptive.alpha(),
                         greedy,
                     );
-                    if allowance == 0 || next_k != 0 || !proposals.is_empty() {
+                    if allowance == 0
+                        || (drafted_for_next && next_k != 0)
+                        || target_k == 0
+                        || !proposals.is_empty()
+                    {
                         proposals_self_gated = next_self_gated;
                         continue;
                     }
                 }
-                // A checkpoint, or the end of a copy streak with drafting
-                // skipped, starts a fresh chain under the updated drafter.
-                let fresh = model.draft_initial_tree(
-                    ctx,
-                    state,
-                    scratch,
-                    sampled[kept],
-                    target_k,
-                    params,
-                    tokens.len(),
-                )?;
+                // A checkpoint, or the end of a plain cooldown or copy streak
+                // with drafting skipped, starts a fresh chain on the active head.
+                let fresh = if target_k == 0 {
+                    Vec::new()
+                } else {
+                    model.draft_initial_tree(
+                        ctx,
+                        state,
+                        scratch,
+                        sampled[kept],
+                        target_k,
+                        params,
+                        tokens.len(),
+                    )?
+                };
                 (proposals, used_copy) = copy_drafter.merge_with_alpha(
                     &fresh,
                     target_k,
-                    max_copy,
+                    copy_limit,
                     adaptive.alpha(),
                     greedy,
                 );
@@ -848,11 +927,45 @@ impl Generator {
         checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
         on_token: &mut dyn FnMut(u32) -> Result<bool>,
     ) -> Result<Generation> {
-        ensure!(!prompt_ids.is_empty(), "empty prompt");
+        self.generate_checkpointed_with_history(
+            ctx,
+            model,
+            state,
+            scratch,
+            prompt_ids,
+            prompt_ids,
+            options,
+            checkpoints,
+            on_token,
+        )
+    }
+
+    /// [`Self::generate_checkpointed`] when `prompt_tail` is only the uncached
+    /// suffix to prefill while `full_prompt` carries the entire prompt history
+    /// (including pre-prefilled or prefix-cached tokens) for zero-compute
+    /// `ContextCopy` suffix drafting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_checkpointed_with_history<M: LanguageModel>(
+        &self,
+        ctx: &MetalContext,
+        model: &M,
+        state: &mut M::State,
+        scratch: &mut M::Scratch,
+        prompt_tail: &[u32],
+        full_prompt: &[u32],
+        options: &GenerateOptions<'_>,
+        checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
+        on_token: &mut dyn FnMut(u32) -> Result<bool>,
+    ) -> Result<Generation> {
+        ensure!(!prompt_tail.is_empty(), "empty prompt");
+        ensure!(
+            full_prompt.ends_with(prompt_tail),
+            "full_prompt must end with prompt_tail"
+        );
         ensure!(options.max_tokens > 0, "max_tokens must be positive");
         let pos_before = state.pos();
         let first =
-            self.begin(ctx, model, state, scratch, prompt_ids, options.sampling)?;
+            self.begin(ctx, model, state, scratch, prompt_tail, options.sampling)?;
 
         let mut tokens = Vec::with_capacity(options.max_tokens.min(4096));
         let (mut drafted, mut accepted) = (0usize, 0usize);
@@ -883,20 +996,22 @@ impl Generator {
                 state,
                 scratch,
                 &tokens,
-                pos_before + prompt_ids.len(),
+                pos_before + prompt_tail.len(),
             )?;
             end
         };
         let finish = match end {
             Some(end) => end,
             None => {
+                let history =
+                    if full_prompt.is_empty() { prompt_tail } else { full_prompt };
                 let resumed = self.resume_with_prompt(
                     ctx,
                     model,
                     state,
                     scratch,
                     &mut tokens,
-                    Some(prompt_ids),
+                    Some(history),
                     options,
                     checkpoints,
                     on_token,
@@ -911,11 +1026,11 @@ impl Generator {
             .checked_sub(pos_before)
             .ok_or_else(|| anyhow::anyhow!("decode state moved backwards"))?;
         // The last drawn token is fed only when a parked step consumed it.
-        let drawn = prompt_ids.len() + tokens.len();
+        let drawn = prompt_tail.len() + tokens.len();
         ensure!(
             fed == drawn - 1 || fed == drawn,
             "state fed {fed} tokens for {} prompt and {} drawn",
-            prompt_ids.len(),
+            prompt_tail.len(),
             tokens.len()
         );
         Ok(Generation { tokens, finish, fed, drafted, accepted })

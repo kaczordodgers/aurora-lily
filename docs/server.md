@@ -377,9 +377,10 @@ across the requests and starts a fresh comparison when the group changes.
 
 Qwen3.5/3.6, Gemma 4, Glimmer, DeepSeek V4 Flash and Mistral 5 Nano
 can use spare rows in a shared step to check predictions for several
-requests together. By default Lily looks for a repeated sequence of at
-least 12 tokens in each request's own history and reuses proposals left
-over from speculative turns. This helps most on repetitive output.
+requests together. By default Lily looks for a repeated sequence of at least 12 tokens in each
+request's own history (re-arming after 4 matching tokens near the previous
+copy cursor after a local edit) and reuses proposals left over from
+speculative turns. This helps most on repetitive output.
 When there are no predictions or no room, each request takes one
 ordinary step. Short prompts and unrelated prose may see no gain.
 
@@ -572,7 +573,11 @@ a base M5 MacBook Air with Inkling 2 Mini, served steps took 32.4 ms plain,
 loses below an acceptance of about 0.47. Where an extra verify row costs
 little, a plain step can win only a near-tie within the timing noise. Plain
 steps need a ceiling of two drafts or more: at `--mtp-drafts 1` the depth
-does not adapt.
+does not adapt. On the native Inkling 2 backend with DFlash2 self-gating,
+a separate plain-decode fallback skips neural drafting for 10 to 24 plain
+one-row steps (fusing DFlash2 context materialization into the verify pass
+and probing for 4 steps) whenever the rolling mean accepted drafts per
+neural step drops below `0.45`; `LILY_ADAPTIVE_DEPTH=0` disables it.
 
 ## Thinking
 

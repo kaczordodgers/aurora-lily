@@ -573,3 +573,157 @@ fn serial_ramp_requires_full_acceptance_beyond_two() {
     let fixed = AdaptiveDepth::new(7, false).with_serial_ramp(true);
     assert_eq!(fixed.depth(), 7);
 }
+
+#[test]
+fn context_copy_cursor_adjacent_fast_rearm_after_local_edit() {
+    let mut cc = ContextCopy::with_wide_window(true, false);
+    let block: Vec<u32> = (100..250).collect();
+    cc.ingest(&block);
+    cc.ingest(&[900, 901, 902]);
+
+    // Cold entry still strictly requires SUFFIX_ENTER_MATCH (12) exact tokens.
+    cc.ingest(&block[..11]);
+    assert!(cc.propose_suffix(NARROW_COPY).is_none());
+    assert_eq!(cc.last_copy_cursor(), None);
+
+    // 12th exact token activates cold entry.
+    cc.ingest(&block[11..12]);
+    let (draft1, len1) = cc
+        .propose_suffix(NARROW_COPY)
+        .expect("12-token cold match must enter ContextCopy");
+    assert_eq!(len1, SUFFIX_ENTER_MATCH);
+    assert_eq!(draft1, block[12..19]);
+
+    // Confirming all 7 copied tokens advances last_copy_cursor to index 18.
+    cc.ingest(&draft1);
+    cc.note_outcome_with_mtp(true, draft1.len(), draft1.len(), 0.70);
+    assert_eq!(cc.last_copy_cursor(), Some(18));
+
+    // A 1-token edit replacing block[19] followed by 3 exact tokens is still short.
+    cc.ingest(&[8001]);
+    cc.note_outcome_with_mtp(false, 5, 1, 0.50);
+    cc.ingest(&block[20..23]);
+    assert!(cc.propose_suffix(NARROW_COPY).is_none());
+
+    // The 4th exact token right after the edit re-arms ContextCopy immediately.
+    cc.ingest(&block[23..24]);
+    let (draft2, len2) = cc
+        .propose_suffix(NARROW_COPY)
+        .expect("4-token match near last_copy_cursor must re-arm");
+    assert_eq!(len2, SUFFIX_REARM_MATCH);
+    assert_eq!(draft2, block[24..31]);
+
+    // Partial accept (3 of 7) + 3-token edit replacing block[27..30] -> cursor at 26.
+    cc.ingest(&draft2[..3]);
+    cc.ingest(&[8002]);
+    cc.note_outcome_with_mtp(true, draft2.len(), 3, 0.70);
+    assert_eq!(cc.last_copy_cursor(), Some(26));
+    cc.ingest(&[8003, 8004]);
+    cc.note_outcome_with_mtp(false, 5, 1, 0.50);
+    cc.ingest(&block[30..34]);
+    let (draft3, len3) = cc
+        .propose_suffix(NARROW_COPY)
+        .expect("4-token match after 3-token edit must re-arm");
+    assert_eq!(len3, SUFFIX_REARM_MATCH);
+    assert_eq!(draft3, block[34..41]);
+
+    // A 4-token match farther than +64 ahead of cursor (or behind cursor) stays off.
+    cc.ingest(&[8010, 8011]);
+    cc.ingest(&block[110..114]);
+    assert!(cc.propose_suffix(NARROW_COPY).is_none());
+    cc.ingest(&[8012, 8013]);
+    cc.ingest(&block[2..6]);
+    assert!(cc.propose_suffix(NARROW_COPY).is_none());
+
+    // Two consecutive zero-accept copy misses trigger cooldown and clear cursor.
+    cc.note_outcome_with_mtp(true, 7, 0, 0.70);
+    cc.note_outcome_with_mtp(true, 7, 0, 0.70);
+    assert_eq!(cc.last_copy_cursor(), None);
+}
+
+#[test]
+fn plain_decode_fallback_triggers_below_breakeven_cools_down_and_probes() {
+    let mut off = PlainDecodeFallback::new(false);
+    for _ in 0..8 {
+        off.observe(1, 0, false);
+        assert!(!off.is_plain());
+    }
+
+    let mut fb = PlainDecodeFallback::new(true);
+    // Healthy acceptance stays on neural drafting.
+    for _ in 0..8 {
+        fb.observe(5, 2, false);
+        assert!(!fb.is_plain());
+    }
+
+    // Low acceptance (~0.25 accepted/step) drives rolling EWMA below 0.45.
+    let mut fb = PlainDecodeFallback::new(true);
+    for &(p, a) in &[(1, 0), (1, 1), (1, 0), (1, 0)] {
+        fb.observe(p, a, false);
+    }
+    assert!(fb.is_plain(), "expected plain cooldown after < 0.45 acceptance");
+
+    // ContextCopy steps do not consume plain-decode cooldown.
+    for _ in 0..5 {
+        fb.observe(7, 7, true);
+        assert!(fb.is_plain());
+    }
+
+    // Cooldown lasts COOLDOWN_MIN plain steps, then opens a probe.
+    for _ in 0..PlainDecodeFallback::COOLDOWN_MIN - 1 {
+        fb.observe(0, 0, false);
+        assert!(fb.is_plain());
+    }
+    fb.observe(0, 0, false);
+    assert!(!fb.is_plain(), "expected probe after initial cooldown");
+
+    // A failed 4-step probe doubles the cooldown window (10 -> 20).
+    for &(p, a) in &[(1, 0), (1, 0), (1, 1), (1, 0)] {
+        assert!(!fb.is_plain());
+        fb.observe(p, a, false);
+    }
+    assert!(fb.is_plain(), "failed probe must re-enter plain cooldown");
+    for _ in 0..(PlainDecodeFallback::COOLDOWN_MIN * 2) - 1 {
+        fb.observe(0, 0, false);
+        assert!(fb.is_plain());
+    }
+    fb.observe(0, 0, false);
+    assert!(!fb.is_plain(), "second probe starts after doubled cooldown");
+
+    // A second failed probe caps at COOLDOWN_MAX (24).
+    for _ in 0..PlainDecodeFallback::PROBE_STEPS {
+        fb.observe(1, 0, false);
+    }
+    assert!(fb.is_plain());
+    for _ in 0..PlainDecodeFallback::COOLDOWN_MAX - 1 {
+        fb.observe(0, 0, false);
+        assert!(fb.is_plain());
+    }
+    fb.observe(0, 0, false);
+    assert!(!fb.is_plain());
+
+    // A successful probe stays active and resets cooldown back to COOLDOWN_MIN.
+    for _ in 0..PlainDecodeFallback::PROBE_STEPS {
+        fb.observe(5, 2, false);
+    }
+    assert!(!fb.is_plain());
+    // Driving acceptance down again starts back at COOLDOWN_MIN (10), not 24.
+    while !fb.is_plain() {
+        fb.observe(1, 0, false);
+    }
+    for _ in 0..PlainDecodeFallback::COOLDOWN_MIN - 1 {
+        fb.observe(0, 0, false);
+        assert!(fb.is_plain());
+    }
+    fb.observe(0, 0, false);
+    assert!(!fb.is_plain());
+
+    // Outside cooldown, a gate-trimmed step (`proposed == 0`) counts as zero
+    // accepted drafts so low-confidence runs still enter plain cooldown.
+    let mut trimmed = PlainDecodeFallback::new(true);
+    for _ in 0..PlainDecodeFallback::MIN_STEPS {
+        assert!(!trimmed.is_plain());
+        trimmed.observe(0, 0, false);
+    }
+    assert!(trimmed.is_plain());
+}

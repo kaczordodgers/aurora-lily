@@ -178,6 +178,9 @@ pub struct Inkling2Model {
     /// Optional external DFlash2 parallel block-diffusion drafter
     /// (`--dflash2` / `LILY_DFLASH2`, e.g. `incoai/Inkling-2-Mini-DFlash2`).
     pub dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
+    /// Device default verify cost curve for DFlash2's confidence gate when
+    /// neither `LILY_VERIFY_COST` nor calibration supplies one.
+    pub(crate) default_verify_cost: crate::dflash2::VerifyCost,
     pub drafts: usize,
     pub vision: Option<Inkling2Vision>,
     /// Optional SSD-backed routed-expert cache (2-tensor GGUF mode) when the
@@ -335,6 +338,9 @@ pub struct VerifyPending {
     /// and DSpark propose in the same command buffer assuming `accepted == gpu_accepted`.
     pub spec_fast_accepted: Option<usize>,
     pub verified_dflash2: bool,
+    /// True when `verify()` already materialized the single kept row into
+    /// DFlash2's KV ring on a plain-decode fallback step (`rows == 1`).
+    pub dflash2_materialized: bool,
     pub params: crate::kernels::sample::SamplingParams,
     pub step0: usize,
 }
@@ -409,6 +415,9 @@ pub struct VerifyScratch {
     pub draft_dists: crate::kernels::sample::DraftDists,
     pub dflash2_tokens: Tensor, // U32 [max_rows]
     pub dflash2_probs: Tensor,  // F32 [max_rows]
+    /// External `ContextCopy` drafts staged via `set_copy_draft_dists` for the
+    /// upcoming sampled verify pass.
+    pub copy_drafts: Vec<u32>,
     pub pending: Option<VerifyPending>,
     #[cfg(target_os = "linux")]
     pub ahead: Option<VerifyAhead>,
@@ -1084,6 +1093,11 @@ impl Inkling2Model {
             acquire_reserve: None,
             dspark: None,
             dflash2: None,
+            default_verify_cost: if ctx.matrix_units() {
+                crate::dflash2::VerifyCost::INKLING
+            } else {
+                crate::dflash2::VerifyCost::INKLING_NO_MU
+            },
             drafts: 0,
             vision: None,
             expert_cache: None,
@@ -1167,6 +1181,19 @@ impl Inkling2Model {
             .as_ref()
             .map_or(0, |ds| 2 * 2 * ds.cfg.n_head_kv * ds.cfg.head_dim);
         target.max(dspark)
+    }
+
+    /// Maximum draft tokens a single `verify` pass can accept (`<= 7`),
+    /// flooring at `NARROW_COPY` so `ContextCopy` can verify up to 7 tokens
+    /// even when `--mtp-drafts` is smaller.
+    pub(crate) fn verify_max_drafts(&self) -> usize {
+        if (self.dspark.is_some() || self.dflash2.is_some()) && self.drafts > 0 {
+            self.drafts
+                .max(crate::spec::control::NARROW_COPY)
+                .min(super::dspark::MAX_DRAFTS)
+        } else {
+            0
+        }
     }
 
     /// Peak GPU bytes one session holds on its way to `capacity` rows with
@@ -1368,10 +1395,9 @@ impl Inkling2Model {
             None
         };
 
-        let verify = if (self.dspark.is_some() || self.dflash2.is_some())
-            && self.drafts > 0
-        {
-            let mv = (1 + self.drafts).min(r);
+        let verify_drafts = self.verify_max_drafts();
+        let verify = if verify_drafts > 0 {
+            let mv = (1 + verify_drafts).min(r);
             let hist_len = self.cfg.sconv_l_cache - 1;
             let mut trace = Vec::with_capacity(self.cfg.n_visits);
             for slot in 0..self.cfg.n_visits {
@@ -1409,6 +1435,7 @@ impl Inkling2Model {
                 )?,
                 dflash2_tokens: Tensor::zeros(ctx, &[mv], DType::U32)?,
                 dflash2_probs: Tensor::zeros(ctx, &[mv], DType::F32)?,
+                copy_drafts: Vec::new(),
                 pending: None,
                 #[cfg(target_os = "linux")]
                 ahead: None,
@@ -1554,7 +1581,7 @@ impl Inkling2Model {
                 .dflash2
                 .as_ref()
                 .map(|df| {
-                    let mv = (1 + self.drafts).clamp(1, r);
+                    let mv = super::policy::verify_rows(verify_drafts, r);
                     crate::dflash2::DFlash2Scratch::new_with_prefill_cap(
                         ctx, &df.config, r, mv, None,
                     )

@@ -1043,6 +1043,119 @@ impl AdaptiveDepth {
 }
 
 // ---------------------------------------------------------------------------
+// Plain-decode fallback for self-gating drafters (DFlash2)
+// ---------------------------------------------------------------------------
+
+/// Plain-decode fallback controller for self-gating drafters (such as DFlash2)
+/// on models that opt into [`crate::engine::Speculation::plain_decode_fallback`].
+///
+/// Tracks a rolling EWMA of accepted drafts per non-copy speculative step.
+/// When rolling accepted drafts drop below [`Self::MIN_ACCEPTED_PER_STEP`]
+/// (`0.45`) after at least [`Self::MIN_STEPS`] observed steps, skips neural
+/// drafting for a cooldown window of plain 1-row `decode(1)` steps (starting
+/// at [`Self::COOLDOWN_MIN`] tokens and doubling up to [`Self::COOLDOWN_MAX`]
+/// on consecutive failed probes), then probes neural drafting for
+/// [`Self::PROBE_STEPS`] steps.
+#[derive(Clone, Debug)]
+pub struct PlainDecodeFallback {
+    enabled: bool,
+    ewma_acc: f64,
+    ewma_w: f64,
+    steps: usize,
+    cooldown_left: usize,
+    cooldown_window: usize,
+    probe_left: usize,
+}
+
+impl PlainDecodeFallback {
+    /// Minimum rolling accepted drafts per neural step to stay on drafting.
+    pub const MIN_ACCEPTED_PER_STEP: f64 = 0.45;
+    /// Minimum neural steps before entering plain-decode cooldown.
+    pub const MIN_STEPS: usize = 4;
+    /// Initial plain-decode cooldown window (in tokens).
+    pub const COOLDOWN_MIN: usize = 10;
+    /// Maximum backed-off plain-decode cooldown window (in tokens).
+    pub const COOLDOWN_MAX: usize = 24;
+    /// Neural probe steps after a plain-decode cooldown finishes.
+    pub const PROBE_STEPS: usize = 4;
+    const DECAY: f64 = 0.75;
+
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ewma_acc: 0.0,
+            ewma_w: 0.0,
+            steps: 0,
+            cooldown_left: 0,
+            cooldown_window: Self::COOLDOWN_MIN,
+            probe_left: 0,
+        }
+    }
+
+    /// True while neural drafting should be skipped in favor of plain 1-row decode.
+    pub fn is_plain(&self) -> bool {
+        self.enabled && self.cooldown_left > 0
+    }
+
+    /// Rolling EWMA of accepted drafts per neural step, if any step was observed.
+    pub fn mean_accepted(&self) -> Option<f64> {
+        (self.ewma_w > 0.0).then(|| self.ewma_acc / self.ewma_w)
+    }
+
+    /// Resets state cleanly after a drafter switch.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.enabled);
+    }
+
+    /// Records one completed step (`from_copy == true` steps are ignored so
+    /// context copies neither trigger fallback nor consume plain cooldown;
+    /// during cooldown `proposed == 0` advances the plain-step counter, while
+    /// outside cooldown a gate-trimmed `proposed == 0` step counts as zero
+    /// accepted drafts).
+    pub fn observe(&mut self, proposed: usize, accepted: usize, from_copy: bool) {
+        if !self.enabled || from_copy {
+            return;
+        }
+        if self.cooldown_left > 0 {
+            if proposed == 0 {
+                self.cooldown_left -= 1;
+                if self.cooldown_left == 0 {
+                    self.probe_left = Self::PROBE_STEPS;
+                    self.ewma_acc = 0.0;
+                    self.ewma_w = 0.0;
+                    self.steps = 0;
+                }
+            }
+            return;
+        }
+        let acc = accepted.min(proposed) as f64;
+        self.ewma_acc = Self::DECAY * self.ewma_acc + acc;
+        self.ewma_w = Self::DECAY * self.ewma_w + 1.0;
+        self.steps += 1;
+        if self.probe_left > 0 {
+            self.probe_left -= 1;
+            if self.probe_left == 0 {
+                let mean = self.ewma_acc / self.ewma_w.max(1e-6);
+                if mean < Self::MIN_ACCEPTED_PER_STEP {
+                    self.cooldown_window =
+                        (self.cooldown_window * 2).min(Self::COOLDOWN_MAX);
+                    self.cooldown_left = self.cooldown_window;
+                } else {
+                    self.cooldown_window = Self::COOLDOWN_MIN;
+                }
+            }
+            return;
+        }
+        if self.steps >= Self::MIN_STEPS {
+            let mean = self.ewma_acc / self.ewma_w.max(1e-6);
+            if mean < Self::MIN_ACCEPTED_PER_STEP {
+                self.cooldown_left = self.cooldown_window;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Zero-compute n-gram context-copy suffix drafting
 // ---------------------------------------------------------------------------
 
@@ -1061,6 +1174,14 @@ pub struct ContextCopy {
     cooldown: usize,
     copy_alpha: f64,
     copy_steps: usize,
+    /// Last confirmed source-history index of an accepted copy token, enabling
+    /// fast cursor-adjacent re-arming ([`SUFFIX_REARM_MATCH`]) across short edits.
+    last_copy_cursor: Option<usize>,
+    /// `history.len()` when `last_copy_cursor` was last confirmed.
+    last_copy_history_len: usize,
+    /// Source-history end index of the latest `propose_suffix` match, promoted
+    /// to `last_copy_cursor` once `note_outcome_with_mtp` sees `accepted > 0`.
+    pending_copy_end: Cell<Option<usize>>,
 }
 
 const TABLE_SIZE: usize = 1 << 16;
@@ -1068,6 +1189,14 @@ const TABLE_MASK: usize = TABLE_SIZE - 1;
 const MAX_HISTORY: usize = 131_072;
 /// Minimum exact backward suffix match length to override MTP with a copy.
 pub const SUFFIX_ENTER_MATCH: usize = 12;
+/// Minimum exact backward suffix match length to re-arm near `last_copy_cursor`.
+pub const SUFFIX_REARM_MATCH: usize = 4;
+/// Maximum forward distance (in tokens) ahead of `last_copy_cursor` eligible
+/// for fast [`SUFFIX_REARM_MATCH`] re-arming after a local edit or rename.
+pub const SUFFIX_REARM_WINDOW: usize = 64;
+/// Ingested tokens after the last accepted copy before `last_copy_cursor`
+/// expires back to cold-start [`SUFFIX_ENTER_MATCH`].
+const CURSOR_STALE_TOKENS: usize = 256;
 /// Maximum backward suffix scan length; hitting it unlocks wide 15-token copies.
 pub const SUFFIX_MAX_MATCH: usize = 64;
 /// Maximum recent candidate occurrences checked per 3-gram.
@@ -1125,6 +1254,9 @@ impl ContextCopy {
                 cooldown: 0,
                 copy_alpha: 0.80,
                 copy_steps: 0,
+                last_copy_cursor: None,
+                last_copy_history_len: 0,
+                pending_copy_end: Cell::new(None),
             };
         }
         Self {
@@ -1150,6 +1282,9 @@ impl ContextCopy {
             cooldown: 0,
             copy_alpha: 0.80,
             copy_steps: 0,
+            last_copy_cursor: None,
+            last_copy_history_len: 0,
+            pending_copy_end: Cell::new(None),
         }
     }
 
@@ -1160,6 +1295,11 @@ impl ContextCopy {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Most recent confirmed source-history index of an accepted copy token.
+    pub fn last_copy_cursor(&self) -> Option<usize> {
+        self.last_copy_cursor
     }
 
     /// True when the drafter is locked onto a wide verbatim suffix streak so
@@ -1185,6 +1325,9 @@ impl ContextCopy {
             self.table3.fill([0, 0]);
             self.table4.fill([0, 0]);
             self.buckets3.clear();
+            self.last_copy_cursor = None;
+            self.last_copy_history_len = 0;
+            self.pending_copy_end.set(None);
             start = 0;
         }
         self.history.extend_from_slice(slice);
@@ -1237,13 +1380,25 @@ impl ContextCopy {
 
     /// Finds the longest exact earlier match (up to [`SUFFIX_MAX_MATCH`] = 64
     /// tokens, scanning up to 32 recent 3-gram occurrences) of the current
-    /// history tail.
+    /// history tail. Cold starts require [`SUFFIX_ENTER_MATCH`] = 12 exact
+    /// tokens; once a recent copy cursor is active, a `>=` [`SUFFIX_REARM_MATCH`]
+    /// (4-token) match within `+1..=`[`SUFFIX_REARM_WINDOW`] (+64) tokens ahead
+    /// of that cursor re-arms immediately across local edits or renames.
     pub fn propose_suffix(&self, wide_limit: usize) -> Option<(Vec<u32>, usize)> {
+        self.pending_copy_end.set(None);
         if !self.enabled || self.cooldown > 0 || wide_limit < MIN_COPY {
             return None;
         }
         let n = self.history.len();
-        if n <= SUFFIX_ENTER_MATCH {
+        let active_cursor = self.last_copy_cursor.filter(|_| {
+            n.saturating_sub(self.last_copy_history_len) <= CURSOR_STALE_TOKENS
+        });
+        let min_enter = if active_cursor.is_some() {
+            SUFFIX_REARM_MATCH
+        } else {
+            SUFFIX_ENTER_MATCH
+        };
+        if n <= min_enter {
             return None;
         }
         let tail = n - 1;
@@ -1281,12 +1436,40 @@ impl ContextCopy {
                 }
             }
         }
-        if best_len < SUFFIX_ENTER_MATCH {
+        let (end, match_len) = if best_len >= SUFFIX_ENTER_MATCH {
+            (best_end?, best_len)
+        } else if let Some(cursor) = active_cursor {
+            let start_idx = candidates.partition_point(|&e| (e as usize) <= cursor);
+            let mut rearm_end: Option<usize> = None;
+            let mut rearm_len = 0usize;
+            for &end_u32 in &candidates[start_idx..] {
+                let end = end_u32 as usize;
+                if end >= tail || end > cursor.saturating_add(SUFFIX_REARM_WINDOW) {
+                    break;
+                }
+                if end < 2
+                    || self.history[end] != self.history[tail]
+                    || self.history[end - 1] != self.history[tail - 1]
+                    || self.history[end - 2] != self.history[tail - 2]
+                {
+                    continue;
+                }
+                let cap = SUFFIX_MAX_MATCH.min(end + 1);
+                let mut len = 3usize;
+                while len < cap && self.history[end - len] == self.history[tail - len] {
+                    len += 1;
+                }
+                if len >= SUFFIX_REARM_MATCH && len > rearm_len {
+                    rearm_len = len;
+                    rearm_end = Some(end);
+                }
+            }
+            (rearm_end?, rearm_len)
+        } else {
             return None;
-        }
-        let end = best_end?;
+        };
         let verbatim =
-            self.wide_window && self.prev_full_copy && best_len == SUFFIX_MAX_MATCH;
+            self.wide_window && self.prev_full_copy && match_len == SUFFIX_MAX_MATCH;
         let take = if verbatim {
             wide_limit.min(MAX_COPY)
         } else {
@@ -1297,7 +1480,8 @@ impl ContextCopy {
         if len < MIN_COPY {
             return None;
         }
-        Some((self.history[end + 1..end + 1 + len].to_vec(), best_len))
+        self.pending_copy_end.set(Some(end));
+        Some((self.history[end + 1..end + 1 + len].to_vec(), match_len))
     }
 
     /// Looks up the most recent earlier match of the current trailing 4-gram
@@ -1437,9 +1621,16 @@ impl ContextCopy {
         }
         self.prev_full_copy =
             used_copy && drafted >= NARROW_COPY && accepted == drafted;
+        let pending_end = self.pending_copy_end.take();
         if used_copy {
             if drafted == 0 {
                 return;
+            }
+            if accepted > 0
+                && let Some(end) = pending_end
+            {
+                self.last_copy_cursor = Some(end + accepted);
+                self.last_copy_history_len = self.history.len();
             }
             let obs = (accepted as f64 / drafted as f64).clamp(0.0, 1.0);
             self.copy_alpha = 0.70 * self.copy_alpha + 0.30 * obs;
@@ -1449,6 +1640,7 @@ impl ContextCopy {
                 if self.miss_streak >= 2 {
                     self.cooldown = 4;
                     self.miss_streak = 0;
+                    self.last_copy_cursor = None;
                 }
             } else {
                 self.miss_streak = 0;
@@ -1459,10 +1651,19 @@ impl ContextCopy {
                 {
                     self.cooldown = 8;
                     self.copy_steps = 0;
+                    self.last_copy_cursor = None;
                 }
             }
-        } else if self.cooldown > 0 {
-            self.cooldown -= 1;
+        } else {
+            if self.cooldown > 0 {
+                self.cooldown -= 1;
+            }
+            if self.last_copy_cursor.is_some()
+                && self.history.len().saturating_sub(self.last_copy_history_len)
+                    > CURSOR_STALE_TOKENS
+            {
+                self.last_copy_cursor = None;
+            }
         }
     }
 }

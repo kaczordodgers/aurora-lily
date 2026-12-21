@@ -713,12 +713,53 @@ impl crate::engine::Speculation for Inkling2Model {
         if self.dspark.is_some() || self.dflash2.is_some() { self.drafts } else { 0 }
     }
 
-    /// A verify with no drafts is a one-row pass whose hidden state
-    /// `finish_speculation` injects into DSpark like any kept row, so DSpark's
-    /// context stays whole across plain steps. DFlash2 gates its own width and
-    /// is left out.
+    fn max_copy_drafts(&self) -> usize {
+        self.verify_max_drafts()
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.verify_max_drafts() > 0
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let max_copy = self.max_copy_drafts();
+        crate::spec::accept::validate_copy_drafts(
+            drafts,
+            max_copy,
+            self.cfg.vocab_unpadded,
+        )?;
+        let vs = scratch.verify.as_mut().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without verify scratch")
+        })?;
+        ensure!(
+            1 + drafts.len() <= vs.max_rows,
+            "{} copy drafts exceed verify scratch rows {}",
+            drafts.len(),
+            vs.max_rows
+        );
+        vs.draft_dists.write_point_mass(drafts)?;
+        vs.copy_drafts.clear();
+        vs.copy_drafts.extend_from_slice(drafts);
+        Ok(())
+    }
+
+    /// A verify with no drafts (`rows == 1`, `next_drafts == 0`) runs a plain
+    /// one-row pass whose hidden state keeps DSpark's or DFlash2's context
+    /// whole across plain steps.
     fn verifies_plain_steps(&self) -> bool {
-        self.dspark.is_some() && self.dflash2.is_none()
+        self.dspark.is_some() || self.dflash2.is_some()
+    }
+
+    fn plain_decode_fallback(&self, state: &Inkling2State) -> bool {
+        state.use_dflash2()
+    }
+
+    fn skips_neural_draft_on_copy(&self, state: &Inkling2State) -> bool {
+        state.use_dflash2()
     }
 
     fn reset_draft_rng(&self, state: &mut Inkling2State) {
@@ -733,13 +774,13 @@ impl crate::engine::Speculation for Inkling2Model {
         state.last_dflash2_drafts.clear();
     }
 
-    /// Under memory pressure `AdaptiveDepth` sets the depth from live step
-    /// times instead ([`super::policy::dflash2_self_gates`]).
+    /// When routed experts stream from SSD, `AdaptiveDepth` sets the depth
+    /// from live step times instead ([`super::policy::dflash2_self_gates`]).
     fn self_gating_drafts(&self, state: &Inkling2State, _drafts: usize) -> bool {
         super::policy::dflash2_self_gates(
             state.use_dflash2(),
             crate::dflash2::draft_gate_env(),
-            self.expert_cache.is_some() || self.memory_limit.is_some(),
+            self.expert_cache.is_some(),
             super::policy::self_gate_env(),
         )
     }
@@ -782,6 +823,9 @@ impl crate::engine::Speculation for Inkling2Model {
         params: &SamplingParams,
         _step0: usize,
     ) -> Result<Vec<u32>> {
+        if let Some(vs) = scratch.verify.as_mut() {
+            vs.copy_drafts.clear();
+        }
         if drafts == 0 {
             state.last_dflash2_drafts.clear();
             return Ok(Vec::new());
@@ -867,6 +911,11 @@ impl crate::engine::Speculation for Inkling2Model {
         step0: usize,
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        let copy_drafts = scratch
+            .verify
+            .as_mut()
+            .map(|vs| std::mem::take(&mut vs.copy_drafts))
+            .unwrap_or_default();
         let rows = 1 + drafts.len();
         state.ensure_capacity(ctx, state.pos + rows)?;
         let tokens: Vec<u32> =
@@ -909,20 +958,30 @@ impl crate::engine::Speculation for Inkling2Model {
             .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
 
         let can_fast_spec = self.dflash2.is_none()
+            && copy_drafts.is_empty()
             && next_drafts > 0
             && self.dspark.as_ref().is_some_and(|ds| ds.cfg.head_dim == 128)
             && state.dspark.is_some()
             && scratch.dspark_cap.is_some();
         let no_penalties = !params.uses_penalties();
-        let use_df2_spec = !params.is_greedy()
-            && !params.uses_penalties()
-            && state.last_draft_dflash2
-            && !drafts.is_empty()
-            && drafts.len() <= state.last_dflash2_drafts.len()
-            && drafts == &state.last_dflash2_drafts[..drafts.len()];
+        let model_drafts: &[u32] =
+            if state.last_draft_dflash2 { &state.last_dflash2_drafts } else { &[] };
+        let use_spec = crate::spec::accept::use_spec_sampling(
+            !params.is_greedy() && no_penalties,
+            drafts,
+            model_drafts,
+            &copy_drafts,
+        );
         let can_dyn = can_fast_spec
             && no_penalties
             && self.can_use_dyn_pos_verify(ctx, state, rows, pos_before);
+        let plain_step = rows == 1 && !can_fast_spec && self.dflash2.is_some();
+        let fuse_dflash2_materialize = plain_step
+            && next_drafts == 0
+            && self.dspark.is_none()
+            && self.dflash2.is_some()
+            && state.dflash2.is_some()
+            && scratch.dflash2.is_some();
 
         let greedy = params.is_greedy() && no_penalties;
         scratch.stage_tokens(&tokens)?;
@@ -1036,7 +1095,8 @@ impl crate::engine::Speculation for Inkling2Model {
                     next_drafts,
                     can_fast_spec,
                     can_dyn,
-                    use_df2_spec,
+                    use_spec,
+                    fuse_dflash2_materialize,
                     n_entries,
                     max_hist_floats,
                 )?;
@@ -1078,6 +1138,7 @@ impl crate::engine::Speculation for Inkling2Model {
                     next_drafts,
                     true,
                     true,
+                    false,
                     false,
                     n_entries,
                     max_hist_floats,
@@ -1134,6 +1195,7 @@ impl crate::engine::Speculation for Inkling2Model {
                 next_drafts,
                 spec_fast_accepted,
                 verified_dflash2: state.last_draft_dflash2,
+                dflash2_materialized: fuse_dflash2_materialize,
                 params: *params,
                 step0,
             });
@@ -1152,11 +1214,16 @@ impl crate::engine::Speculation for Inkling2Model {
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
         draft.wait()?;
-        let pending = scratch
-            .verify
-            .as_mut()
-            .and_then(|v| v.pending.take())
-            .ok_or_else(|| anyhow::anyhow!("finish_speculation without verify"))?;
+        let pending = {
+            let vs = scratch
+                .verify
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("finish_speculation without verify"))?;
+            vs.copy_drafts.clear();
+            vs.pending
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("finish_speculation without verify"))?
+        };
         let kept = crate::spec_control::kept_rows(accepted, pending.rows)?;
         state.last_verified_dflash2 = pending.verified_dflash2;
         state.last_dflash2_drafts.clear();
@@ -1242,15 +1309,19 @@ impl crate::engine::Speculation for Inkling2Model {
         } else {
             pending.next_drafts
         };
-        if has_df2 || has_ds {
+        let need_df2_materialize = has_df2 && !pending.dflash2_materialized;
+        let need_pass =
+            gpu_rollback || need_df2_materialize || has_ds || (do_propose && has_df2);
+        if need_pass {
             let cp = ctx.begin_concurrent()?;
             #[cfg(target_os = "linux")]
             cp.set_short();
             if gpu_rollback && let Some(vs) = &scratch.verify {
                 self.encode_sconv_rollback(ctx, &cp, state, vs, pending.rows, kept)?;
             }
-            if let (Some(df), Some(dst), Some(dsc)) =
-                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+            if need_df2_materialize
+                && let (Some(df), Some(dst), Some(dsc)) =
+                    (&self.dflash2, &state.dflash2, &scratch.dflash2)
             {
                 df.materialize_ctx(
                     ctx,
@@ -1825,12 +1896,14 @@ impl Inkling2Model {
     ) -> Result<Vec<u32>> {
         use crate::dflash2::Proposals;
 
-        // Looped grouped MoE with BQ=8 Split-K has a flatter marginal cost
-        // (`VerifyCost::INKLING`) unless tuned or set by `LILY_VERIFY_COST`.
+        // Looped grouped MoE with BQ=8 Split-K uses the device's default
+        // verify curve (`VerifyCost::INKLING` with matrix units,
+        // `VerifyCost::INKLING_NO_MU` without) unless tuned or overridden.
         let gate = super::policy::proposal_gate(
             crate::dflash2::draft_gate_env(),
             super::policy::verify_cost_env(),
             self.dflash2.as_deref().and_then(|d| d.verify_cost),
+            self.default_verify_cost,
         );
         Proposals::new(&vs.dflash2_tokens, &vs.dflash2_probs).stage(
             limit,
@@ -1855,9 +1928,11 @@ impl Inkling2Model {
         can_fast_spec: bool,
         use_dyn_pos: bool,
         use_spec: bool,
+        fuse_dflash2_materialize: bool,
         n_entries: usize,
         max_hist_floats: usize,
     ) -> Result<()> {
+        let plain_step = rows == 1 && !can_fast_spec && self.dflash2.is_some();
         let pos_gpu = use_dyn_pos.then_some((&vs.pos_gpu, pos_est));
         let df_aux =
             scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
@@ -1871,17 +1946,35 @@ impl Inkling2Model {
             false,
             true,
             self.dspark.is_some(),
-            true,
+            !plain_step,
             pos_gpu,
             df_aux,
         )?;
+        if fuse_dflash2_materialize
+            && let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                cp,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                1,
+                crate::kernels::Arg::Const(1),
+                pos_est,
+                0,
+                &scratch.dflash2_dequant,
+            )?;
+        }
         cp.memory_barrier()?;
         let vocab = self.cfg.vocab_unpadded;
+        let logits_buf = if plain_step { &scratch.logits } else { &vs.logits };
         if params.is_greedy() && !params.uses_penalties() {
             crate::kernels::inkling2::argmax_rows(
                 ctx,
                 cp,
-                &vs.logits,
+                logits_buf,
                 &vs.argmax_val,
                 &vs.argmax_idx,
                 &vs.draws_gpu,
@@ -1890,7 +1983,7 @@ impl Inkling2Model {
             )?;
         } else {
             for r in 0..rows {
-                let row_logits = vs.logits.view(r * vocab, &[vocab])?;
+                let row_logits = logits_buf.view(r * vocab, &[vocab])?;
                 let out = vs.draws_gpu.view(r, &[1])?;
                 if use_spec && r + 1 < rows {
                     let dist = vs.draft_dists.slot(r)?;

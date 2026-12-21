@@ -19,7 +19,7 @@ fn self_gate_setting_reads_on_off_and_ignores_the_rest() {
 fn memory_bound_loads_hand_dflash2_depth_to_adaptive_depth() {
     // Resident loads keep the confidence gate alone, as before.
     assert!(dflash2_self_gates(true, true, false, None));
-    // Streaming or limited loads time their steps instead.
+    // Streaming loads time their steps instead.
     assert!(!dflash2_self_gates(true, true, true, None));
     // The override wins either way.
     assert!(dflash2_self_gates(true, true, true, Some(true)));
@@ -65,11 +65,45 @@ fn an_explicit_verify_cost_wins_over_a_tuned_one_and_the_default() {
     let set = VerifyCost { first: 1.5, marginal: 0.4 };
     let tuned = VerifyCost { first: 1.2, marginal: 0.1 };
     let inkling = (VerifyCost::INKLING.first, VerifyCost::INKLING.marginal);
-    assert_eq!(pair(proposal_gate(true, None, None)), Some(inkling));
-    assert_eq!(pair(proposal_gate(true, None, Some(tuned))), Some((1.2, 0.1)));
-    assert_eq!(pair(proposal_gate(true, Some(set), Some(tuned))), Some((1.5, 0.4)));
-    assert_eq!(pair(proposal_gate(true, Some(set), None)), Some((1.5, 0.4)));
-    assert!(proposal_gate(false, Some(set), Some(tuned)).is_none());
+    let no_mu = (VerifyCost::INKLING_NO_MU.first, VerifyCost::INKLING_NO_MU.marginal);
+    assert_eq!(no_mu, (1.15, 0.14));
+    assert_eq!(
+        pair(proposal_gate(true, None, None, VerifyCost::INKLING)),
+        Some(inkling)
+    );
+    // Clearing a tuned curve (e.g. calibration baseline or loss) preserves the
+    // hardware default instead of falling back to matrix-unit cost.
+    assert_eq!(
+        pair(proposal_gate(true, None, None, VerifyCost::INKLING_NO_MU)),
+        Some(no_mu)
+    );
+    assert_eq!(
+        pair(proposal_gate(true, Some(set), None, VerifyCost::INKLING_NO_MU)),
+        Some((1.5, 0.4))
+    );
+    assert_eq!(
+        pair(proposal_gate(true, None, Some(tuned), VerifyCost::INKLING_NO_MU)),
+        Some((1.2, 0.1))
+    );
+    assert_eq!(
+        pair(proposal_gate(true, Some(set), Some(tuned), VerifyCost::INKLING)),
+        Some((1.5, 0.4))
+    );
+    assert_eq!(
+        pair(proposal_gate(true, Some(set), None, VerifyCost::INKLING)),
+        Some((1.5, 0.4))
+    );
+    assert!(
+        proposal_gate(false, Some(set), Some(tuned), VerifyCost::INKLING).is_none()
+    );
+}
+
+#[test]
+fn dflash2_verify_rows_covers_copy_window_when_drafts_are_smaller() {
+    // Default `--mtp-drafts 2` still allocates 8 verify rows for 7-token copies.
+    assert_eq!(verify_rows(7, 256), 8);
+    assert_eq!(verify_rows(7, 6), 6);
+    assert_eq!(verify_rows(0, 64), 1);
 }
 
 #[cfg(target_os = "linux")]

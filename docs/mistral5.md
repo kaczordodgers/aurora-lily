@@ -343,7 +343,8 @@ These decisions use the raw logits before temperature and truncation.
 They do not depend on which token the sampler draws at that position.
 
 ContextCopy can replace the neural chain when the current suffix matches
-12 or more earlier tokens. It proposes up to seven tokens, then up to
+12 or more earlier tokens (or 4 matching tokens near the previous copy
+cursor after a local edit). It proposes up to seven tokens, then up to
 15 on a 64-token match after a fully accepted copy. During a sustained
 match Lily can skip the neural pass. This works for greedy and sampled
 requests. A copied token has proposal probability one, so the same

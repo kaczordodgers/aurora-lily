@@ -30,6 +30,8 @@ impl VerifyCost {
 
     pub const DENSE: Self = Self { first: 1.06, marginal: 0.06 };
     pub const INKLING: Self = Self { first: 1.07, marginal: 0.07 };
+    /// Inkling 2 Mini on GPUs without 16x16 matrix units (measured 2026-12-21).
+    pub const INKLING_NO_MU: Self = Self { first: 1.15, marginal: 0.14 };
     pub const LARGE_MOE: Self = Self { first: 1.32, marginal: 0.24 };
     /// The original Qwen4 cost curve, also the fallback without a calibration.
     pub const DEFAULT: Self = Self { first: 1.16, marginal: 0.16 };

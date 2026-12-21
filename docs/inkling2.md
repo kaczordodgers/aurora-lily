@@ -70,13 +70,21 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   draft LM head on full-resident native loads (`--mtp-drafts 7`), and
   outperforms DSpark across 1K, 4K, and 8K context with 128/128 bit-exact greedy
   parity (hybrid DSpark fallback stays opt-in via `LILY_DFLASH2_HYBRID=1`).
-  DFlash2's confidence gate prices proposals with a fixed verify cost measured
-  with every expert resident, so under SSD expert streaming or a memory limit
-  `AdaptiveDepth` sets the depth from measured step times instead, and the gate
-  trims proposals below it. `LILY_DFLASH2_SELF_GATE=1` or `=0` forces either
-  choice on every load. `LILY_VERIFY_COST=first,marginal` (both finite and
-  positive, e.g. `1.07,0.07`) replaces the gate's cost curve, including a
-  tuned one.
+  DFlash2's confidence gate prices proposals with a fixed verify cost
+  (`VerifyCost::INKLING` on matrix-unit GPUs, `VerifyCost::INKLING_NO_MU`
+  `(1.15, 0.14)` on GPUs without matrix units, on the native Inkling 2
+  backend). Under SSD expert streaming `AdaptiveDepth` sets the depth from
+  measured step times instead, while 100%-resident native loads (including
+  under `--memory-limit-gb`) stay on DFlash2 self-gating and fall back to
+  plain one-row decode (fusing DFlash2 context materialization into the same
+  command buffer) when the rolling mean accepted drafts per neural step drops
+  below `0.45` (`LILY_ADAPTIVE_DEPTH=0` disables the plain fallback). On the
+  native backend `ContextCopy` bypasses the DFlash2 draft pass on verbatim
+  prompt continuations (seeding full prompt history in solo serve and
+  re-arming after 4 cursor-adjacent matching tokens). `LILY_DFLASH2_SELF_GATE=1`
+  or `=0` forces either choice on every load. `LILY_VERIFY_COST=first,marginal`
+  (both finite and positive, e.g. `1.07,0.07`) replaces the gate's cost curve,
+  including a tuned one.
 - **Vision tower** (`mmproj`): `src/inkling2/vision.rs` implements the
   `inkling2v` ViT + projector (`mmproj-F16.gguf` / `mmproj-BF16.gguf` /
   `mmproj-Inkling-2-Mini-Q8_0.gguf`); HTTP image-request routing for 20x20
