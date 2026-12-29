@@ -421,6 +421,9 @@ shared uint part_i[ARGMAX_TG / 32];
 shared float part_s[ARGMAX_TG / 32];
 
 // (bv, bi, bs) absorbs (v, i, s): s is the sum of exp(. - v) of its part.
+// The larger side needs no exp(). A side whose maximum is 25 or more below is
+// dropped: each of its terms is at most exp(-25) = 1.4e-11 of the leading one,
+// and most logits of a vocabulary are that low.
 void argmax_prob_merge(inout float bv, inout uint bi, inout float bs, float v, uint i, float s) {
     if (v == -1.0 / 0.0) return;
     if (bv == -1.0 / 0.0) {
@@ -429,12 +432,16 @@ void argmax_prob_merge(inout float bv, inout uint bi, inout float bs, float v, u
         bs = s;
         return;
     }
-    const float m = max(bv, v);
-    bs = bs * exp(bv - m) + s * exp(v - m);
-    if (v > bv || (v == bv && i < bi)) {
+    if (v > bv) {
+        const float d = bv - v;
+        bs = (d > -25.0 ? bs * exp(d) : 0.0) + s;
+        bv = v;
         bi = i;
+    } else {
+        const float d = v - bv;
+        if (d > -25.0) bs += s * exp(d);
+        if (v == bv && i < bi) bi = i;
     }
-    bv = m;
 }
 void argmax_prob_fold(inout float bv, inout uint bi, inout float bs) {
     for (uint off = 16; off > 0; off >>= 1) {

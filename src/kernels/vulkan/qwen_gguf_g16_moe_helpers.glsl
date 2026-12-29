@@ -23,28 +23,43 @@ void qg16_init_iq4_lut128() {
 float qg16_dot_iq4_xs_one(uint64_t row, uint t, uint64_t x_base) {
     const uint64_t b = row + uint64_t(t >> 3u) * 136u;
     const uint ib = t & 7u;
-    const uvec2 hdr = U32x2(b).v[0];
+    const uvec2 hdr = U32x2RO(b).v[0];
     const float d = glm53_h2f(hdr.x & 0xffffu);
     const uint sh = hdr.x >> 16u;
     const uint ls = ((hdr.y >> (4u * ib)) & 0xfu) | (((sh >> (2u * ib)) & 3u) << 4u);
     const float dl = qg16_pmul(d, float(int(ls) - 32));
-    const uvec4 qv = U32x4(b + 8u + 16u * ib).v[0];
+    const uvec4 qv = U32x4RO(b + 8u + 16u * ib).v[0];
     const uint64_t xb = x_base + uint64_t(t) * 64u;
     float s = 0.0;
-    [[unroll]] for (uint g = 0u; g < 4u; g++) {
-        const uint word = qv[g];
-        const vec2 a0 = unpackHalf2x16(qg16_iq4_lut[word & 255u]);
-        const vec2 a1 = unpackHalf2x16(qg16_iq4_lut[(word >> 8u) & 255u]);
-        const vec2 a2 = unpackHalf2x16(qg16_iq4_lut[(word >> 16u) & 255u]);
-        const vec2 a3 = unpackHalf2x16(qg16_iq4_lut[word >> 24u]);
-        const vec4 w0 = qg16_pmul4(vec4(dl), vec4(a0.x, a1.x, a2.x, a3.x));
-        const vec4 w1 = qg16_pmul4(vec4(dl), vec4(a0.y, a1.y, a2.y, a3.y));
-        const vec4 x0 = qg16_bf16_vec4(U32x2(xb + 8u * g).v[0]);
-        const vec4 x1 = qg16_bf16_vec4(U32x2(xb + 32u + 8u * g).v[0]);
-        s = qg16_padd(s, qg16_sum4(qg16_pfma4(w1, x1, qg16_pmul4(w0, x0))));
+    [[unroll]] for (uint p = 0u; p < 2u; p++) {
+        const uvec4 xl = U32x4RO(xb + 16u * p).v[0];
+        const uvec4 xh = U32x4RO(xb + 32u + 16u * p).v[0];
+        {
+            const uint word = qv[2u * p];
+            const vec2 a0 = unpackHalf2x16(qg16_iq4_lut[word & 255u]);
+            const vec2 a1 = unpackHalf2x16(qg16_iq4_lut[(word >> 8u) & 255u]);
+            const vec2 a2 = unpackHalf2x16(qg16_iq4_lut[(word >> 16u) & 255u]);
+            const vec2 a3 = unpackHalf2x16(qg16_iq4_lut[word >> 24u]);
+            const vec4 w0 = vec4(a0.x, a1.x, a2.x, a3.x);
+            const vec4 w1 = vec4(a0.y, a1.y, a2.y, a3.y);
+            s = qg16_padd(s, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(xh.xy), qg16_pmul4(w0, qg16_bf16_vec4(xl.xy)))));
+        }
+        {
+            const uint word = qv[2u * p + 1u];
+            const vec2 a0 = unpackHalf2x16(qg16_iq4_lut[word & 255u]);
+            const vec2 a1 = unpackHalf2x16(qg16_iq4_lut[(word >> 8u) & 255u]);
+            const vec2 a2 = unpackHalf2x16(qg16_iq4_lut[(word >> 16u) & 255u]);
+            const vec2 a3 = unpackHalf2x16(qg16_iq4_lut[word >> 24u]);
+            const vec4 w0 = vec4(a0.x, a1.x, a2.x, a3.x);
+            const vec4 w1 = vec4(a0.y, a1.y, a2.y, a3.y);
+            s = qg16_padd(s, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(xh.zw), qg16_pmul4(w0, qg16_bf16_vec4(xl.zw)))));
+        }
     }
-    return s;
+    return qg16_pmul(dl, s);
 }
+// Scales each weight before its product, unlike `qg16_dot_iq4_xs_one` and
+// `_multi2`: `qg_g16_moe_gate_up_grouped_iq4_xs` has to match
+// `qg_g16_moe_gate_up2_iq4_xs` (qwen_gguf_g16_moe_q8.comp) bit for bit.
 void qg16_dot_iq4_xs_multi(
     uint64_t row, uint t, uint cnt,
     uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
@@ -52,12 +67,12 @@ void qg16_dot_iq4_xs_multi(
 ) {
     const uint64_t b = row + uint64_t(t >> 3u) * 136u;
     const uint ib = t & 7u;
-    const uvec2 hdr = U32x2(b).v[0];
+    const uvec2 hdr = U32x2RO(b).v[0];
     const float d = glm53_h2f(hdr.x & 0xffffu);
     const uint sh = hdr.x >> 16u;
     const uint ls = ((hdr.y >> (4u * ib)) & 0xfu) | (((sh >> (2u * ib)) & 3u) << 4u);
     const float dl = qg16_pmul(d, float(int(ls) - 32));
-    const uvec4 qv = U32x4(b + 8u + 16u * ib).v[0];
+    const uvec4 qv = U32x4RO(b + 8u + 16u * ib).v[0];
     const uint64_t t_off = uint64_t(t) * 64u;
     vec4 s = vec4(0.0);
     [[unroll]] for (uint g = 0u; g < 4u; g++) {
@@ -70,19 +85,99 @@ void qg16_dot_iq4_xs_multi(
         const vec4 w1 = qg16_pmul4(vec4(dl), vec4(a0.y, a1.y, a2.y, a3.y));
         const uint64_t g_lo = t_off + 8u * g;
         const uint64_t g_hi = t_off + 32u + 8u * g;
-        s.x = qg16_padd(s.x, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(U32x2(x0 + g_hi).v[0]), qg16_pmul4(w0, qg16_bf16_vec4(U32x2(x0 + g_lo).v[0])))));
-        s.y = qg16_padd(s.y, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(U32x2(x1 + g_hi).v[0]), qg16_pmul4(w0, qg16_bf16_vec4(U32x2(x1 + g_lo).v[0])))));
+        s.x = qg16_padd(s.x, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(U32x2RO(x0 + g_hi).v[0]), qg16_pmul4(w0, qg16_bf16_vec4(U32x2RO(x0 + g_lo).v[0])))));
+        s.y = qg16_padd(s.y, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(U32x2RO(x1 + g_hi).v[0]), qg16_pmul4(w0, qg16_bf16_vec4(U32x2RO(x1 + g_lo).v[0])))));
         if (cnt > 2u) {
-            s.z = qg16_padd(s.z, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(U32x2(x2 + g_hi).v[0]), qg16_pmul4(w0, qg16_bf16_vec4(U32x2(x2 + g_lo).v[0])))));
+            s.z = qg16_padd(s.z, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(U32x2RO(x2 + g_hi).v[0]), qg16_pmul4(w0, qg16_bf16_vec4(U32x2RO(x2 + g_lo).v[0])))));
         }
         if (cnt > 3u) {
-            s.w = qg16_padd(s.w, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(U32x2(x3 + g_hi).v[0]), qg16_pmul4(w0, qg16_bf16_vec4(U32x2(x3 + g_lo).v[0])))));
+            s.w = qg16_padd(s.w, qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(U32x2RO(x3 + g_hi).v[0]), qg16_pmul4(w0, qg16_bf16_vec4(U32x2RO(x3 + g_lo).v[0])))));
         }
     }
     acc.x = qg16_padd(acc.x, s.x);
     acc.y = qg16_padd(acc.y, s.y);
     if (cnt > 2u) acc.z = qg16_padd(acc.z, s.z);
     if (cnt > 3u) acc.w = qg16_padd(acc.w, s.w);
+}
+// Two weight rows over the same X rows, with the group scale applied after the
+// sum as in `qg16_dot_iq4_xs_one`.
+void qg16_dot_iq4_xs_multi2(
+    uint64_t row0, uint64_t row1, uint t, uint cnt,
+    uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
+    inout vec4 acc0, inout vec4 acc1
+) {
+    const uint64_t sb_off = uint64_t(t >> 3u) * 136u;
+    const uint ib = t & 7u;
+    const uint64_t b0 = row0 + sb_off;
+    const uint64_t b1 = row1 + sb_off;
+    const uvec2 hdr0 = U32x2RO(b0).v[0];
+    const uvec2 hdr1 = U32x2RO(b1).v[0];
+    const float d0 = glm53_h2f(hdr0.x & 0xffffu);
+    const float d1 = glm53_h2f(hdr1.x & 0xffffu);
+    const uint ls0 = ((hdr0.y >> (4u * ib)) & 0xfu) | ((((hdr0.x >> 16u) >> (2u * ib)) & 3u) << 4u);
+    const uint ls1 = ((hdr1.y >> (4u * ib)) & 0xfu) | ((((hdr1.x >> 16u) >> (2u * ib)) & 3u) << 4u);
+    const float dl0 = qg16_pmul(d0, float(int(ls0) - 32));
+    const float dl1 = qg16_pmul(d1, float(int(ls1) - 32));
+    const uvec4 qv0 = U32x4RO(b0 + 8u + 16u * ib).v[0];
+    const uvec4 qv1 = U32x4RO(b1 + 8u + 16u * ib).v[0];
+    const uint64_t t_off = uint64_t(t) * 64u;
+    vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const uint word0 = qv0[g];
+        const vec2 a00 = unpackHalf2x16(qg16_iq4_lut[word0 & 255u]);
+        const vec2 a01 = unpackHalf2x16(qg16_iq4_lut[(word0 >> 8u) & 255u]);
+        const vec2 a02 = unpackHalf2x16(qg16_iq4_lut[(word0 >> 16u) & 255u]);
+        const vec2 a03 = unpackHalf2x16(qg16_iq4_lut[word0 >> 24u]);
+        const vec4 w0_l = vec4(a00.x, a01.x, a02.x, a03.x);
+        const vec4 w0_h = vec4(a00.y, a01.y, a02.y, a03.y);
+
+        const uint word1 = qv1[g];
+        const vec2 a10 = unpackHalf2x16(qg16_iq4_lut[word1 & 255u]);
+        const vec2 a11 = unpackHalf2x16(qg16_iq4_lut[(word1 >> 8u) & 255u]);
+        const vec2 a12 = unpackHalf2x16(qg16_iq4_lut[(word1 >> 16u) & 255u]);
+        const vec2 a13 = unpackHalf2x16(qg16_iq4_lut[word1 >> 24u]);
+        const vec4 w1_l = vec4(a10.x, a11.x, a12.x, a13.x);
+        const vec4 w1_h = vec4(a10.y, a11.y, a12.y, a13.y);
+
+        const uint64_t g_lo = t_off + 8u * g;
+        const uint64_t g_hi = t_off + 32u + 8u * g;
+        {
+            const vec4 xl = qg16_bf16_vec4(U32x2RO(x0 + g_lo).v[0]);
+            const vec4 xh = qg16_bf16_vec4(U32x2RO(x0 + g_hi).v[0]);
+            s0.x = qg16_padd(s0.x, qg16_sum4(qg16_pfma4(w0_h, xh, qg16_pmul4(w0_l, xl))));
+            s1.x = qg16_padd(s1.x, qg16_sum4(qg16_pfma4(w1_h, xh, qg16_pmul4(w1_l, xl))));
+        }
+        {
+            const vec4 xl = qg16_bf16_vec4(U32x2RO(x1 + g_lo).v[0]);
+            const vec4 xh = qg16_bf16_vec4(U32x2RO(x1 + g_hi).v[0]);
+            s0.y = qg16_padd(s0.y, qg16_sum4(qg16_pfma4(w0_h, xh, qg16_pmul4(w0_l, xl))));
+            s1.y = qg16_padd(s1.y, qg16_sum4(qg16_pfma4(w1_h, xh, qg16_pmul4(w1_l, xl))));
+        }
+        if (cnt > 2u) {
+            const vec4 xl = qg16_bf16_vec4(U32x2RO(x2 + g_lo).v[0]);
+            const vec4 xh = qg16_bf16_vec4(U32x2RO(x2 + g_hi).v[0]);
+            s0.z = qg16_padd(s0.z, qg16_sum4(qg16_pfma4(w0_h, xh, qg16_pmul4(w0_l, xl))));
+            s1.z = qg16_padd(s1.z, qg16_sum4(qg16_pfma4(w1_h, xh, qg16_pmul4(w1_l, xl))));
+        }
+        if (cnt > 3u) {
+            const vec4 xl = qg16_bf16_vec4(U32x2RO(x3 + g_lo).v[0]);
+            const vec4 xh = qg16_bf16_vec4(U32x2RO(x3 + g_hi).v[0]);
+            s0.w = qg16_padd(s0.w, qg16_sum4(qg16_pfma4(w0_h, xh, qg16_pmul4(w0_l, xl))));
+            s1.w = qg16_padd(s1.w, qg16_sum4(qg16_pfma4(w1_h, xh, qg16_pmul4(w1_l, xl))));
+        }
+    }
+    acc0.x = qg16_padd(acc0.x, qg16_pmul(dl0, s0.x));
+    acc1.x = qg16_padd(acc1.x, qg16_pmul(dl1, s1.x));
+    acc0.y = qg16_padd(acc0.y, qg16_pmul(dl0, s0.y));
+    acc1.y = qg16_padd(acc1.y, qg16_pmul(dl1, s1.y));
+    if (cnt > 2u) {
+        acc0.z = qg16_padd(acc0.z, qg16_pmul(dl0, s0.z));
+        acc1.z = qg16_padd(acc1.z, qg16_pmul(dl1, s1.z));
+    }
+    if (cnt > 3u) {
+        acc0.w = qg16_padd(acc0.w, qg16_pmul(dl0, s0.w));
+        acc1.w = qg16_padd(acc1.w, qg16_pmul(dl1, s1.w));
+    }
 }
 #endif
 

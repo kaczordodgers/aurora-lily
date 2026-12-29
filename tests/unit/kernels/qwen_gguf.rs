@@ -1956,16 +1956,28 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_gemv_q4_k_m6",
         "qg_g16_gemv_q4_k_m7",
         "qg_g16_gemv_q4_k_m8",
+        "qg_g16_gemv_q4_k_k4_i8_r2_m1",
+        "qg_g16_gemv_q4_k_k4_i8_r2_m8",
         "qg_g16_gemv_q5_k_m1",
         "qg_g16_gemv_q5_k_m5",
         "qg_g16_gemv_q5_k_m6",
         "qg_g16_gemv_q5_k_m7",
         "qg_g16_gemv_q5_k_m8",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m1",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m5",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m6",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m7",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m8",
         "qg_g16_gemv_q6_k_m1",
         "qg_g16_gemv_q6_k_m5",
         "qg_g16_gemv_q6_k_m6",
         "qg_g16_gemv_q6_k_m7",
         "qg_g16_gemv_q6_k_m8",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m1",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m5",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m6",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m7",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m8",
         "qg_g16_gemv_q8_0_m1",
         "qg_g16_gemv_q8_0_m4",
         "qg_g16_gemv_q8_0_m5",
@@ -2192,6 +2204,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_gemv_f32_m8",
         "qg_g16_gemv_q4_k_m8",
         "qg_g16_gemv_q5_k_m8",
+        "qg_g16_gemv_q6_k_m8",
         "qg_hc_read_up_mix_q8_0",
         "qg_hc_read_up_mix_q8_0_m8",
         "qg_g16_moe_gate_up_grouped_iq4_xs",
@@ -3128,7 +3141,7 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
         (GgmlType::Iq1S, GgmlType::Iq2S, 130usize),
         (GgmlType::Iq4Xs, GgmlType::Q4K, 130usize),
         (GgmlType::Q4K, GgmlType::Q5K, 130usize),
-        (GgmlType::Q5K, GgmlType::Iq4Xs, 130usize),
+        (GgmlType::Q5K, GgmlType::Iq4Xs, 131usize),
         (GgmlType::Q8_0, GgmlType::Q8_0, 130usize),
     ] {
         if (gu_ty == GgmlType::Q8_0 || down_ty == GgmlType::Q8_0) && !ctx.shader_int8()
@@ -3172,7 +3185,13 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
                 let tx1 = tx.view(row * k, &[k]).unwrap();
                 let tsel1 = tsel.view(row * used, &[used]).unwrap();
                 let tsc1 = tsc.view(row * used, &[used]).unwrap();
-                let tsh1 = tsh.view(row * h, &[h]).unwrap();
+                let tsh1 = Tensor::from_bytes(
+                    &ctx,
+                    &tsh.raw_bytes()[row * h * 2..(row + 1) * h * 2],
+                    &[h],
+                    DType::BF16,
+                )
+                .unwrap();
                 let tsg1 = tsg.view(row, &[1]).unwrap();
                 let act1 = Tensor::zeros(&ctx, &[used * ff], DType::BF16).unwrap();
                 let out1 = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
@@ -12457,6 +12476,485 @@ fn g16_gemv_q4_k_k4_i8_matches_cpu_and_invariant_m1_to_m8() {
         y_cancel.to_f32().unwrap()[0],
         0.0,
         "Q4_K k4_i8_r2 must cancel zero weights exactly"
+    );
+
+    // Without matrix units, routed `gemv_sets` on small N with K = 4096
+    // (split == 8) must reach `q4_k_k4_i8_r2`, not the generic
+    // `qg_gemv_q4_k_m1`.
+    if g16_kernels_enabled()
+        && !ctx.matrix_units()
+        && q4k_gemv_mode() == Q4kGemvMode::K4I8R2
+    {
+        let (k, n) = (4096usize, 35usize);
+        let raw = random_blocks(&mut rng, GgmlType::Q4K, n * k);
+        let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, n).unwrap();
+        let (_, tx_all) = bf16_input(&ctx, &mut rng, 8 * k);
+        for m in [1usize, 4, 6, 8] {
+            let tx = tx_all.view(0, &[m * k]).unwrap();
+            let y_direct = Tensor::zeros(&ctx, &[m * n], DType::F32).unwrap();
+            let y_routed = Tensor::zeros(&ctx, &[m * n], DType::F32).unwrap();
+            dispatch_k4_i8(R2_NAMES[m - 1], 4, 64, &tx, &[(&w, &y_direct)], k);
+            run(&ctx, |p| {
+                gemv_sets(&ctx, p, &tx, &[(&w, &y_routed)], m, k, None).unwrap();
+            });
+            assert_eq!(
+                y_routed.raw_bytes(),
+                y_direct.raw_bytes(),
+                "Q4_K gemv_sets small-N K=4096 m={m} did not route to k4_i8_r2"
+            );
+        }
+    }
+}
+
+/// The INT8 Q5_K and Q6_K GEMVs need shader INT8, 256-wide blocks and a GPU
+/// without matrix units. Any other case keeps the kernel it had.
+#[cfg(target_os = "linux")]
+#[test]
+fn k4_i8_gemv_route_has_its_edges() {
+    let name = |ty, k, int8, matrix_units| {
+        g16_gemv_name(ty, k, 1, 64, true, int8, matrix_units, false).map(|(n, ..)| n)
+    };
+    for (ty, i8_name, old_name) in [
+        (GgmlType::Q5K, "qg_g16_gemv_q5_k_k4_i8_r2_m1", "qg_g16_gemv_q5_k_m1"),
+        (GgmlType::Q6K, "qg_g16_gemv_q6_k_k4_i8_r2_m1", "qg_g16_gemv_q6_k_m1"),
+    ] {
+        assert_eq!(name(ty, 2048, true, false), Some(i8_name));
+        assert_eq!(name(ty, 2048, false, false), Some(old_name));
+        assert_eq!(name(ty, 2048, true, true), Some(old_name));
+        assert!(!g16_k4_i8_eligible(ty, 2048 + 32, true, false));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn g16_gemv_q5_k_k4_i8_matches_cpu_and_invariant_m1_to_m8() {
+    let ctx = ctx();
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(4073);
+    let expect_rows = |c: &[f32], cols: usize, n_rows: usize, x: &[f32], m: usize| {
+        let mut e = Vec::with_capacity(m * n_rows);
+        for i in 0..m {
+            let xi = &x[i * cols..(i + 1) * cols];
+            for n in 0..n_rows {
+                e.push(dot(&c[n * cols..(n + 1) * cols], xi));
+            }
+        }
+        e
+    };
+    let dispatch_k4_i8 = |name: &'static str,
+                          rows_per_tg: usize,
+                          tg_threads: usize,
+                          tx: &Tensor,
+                          sets: &[(&QWeight, &Tensor)],
+                          k: usize,
+                          x_row_stride: usize| {
+        let mut groups = 0usize;
+        let mut bf_mask = 0usize;
+        for (s, &(w, y)) in sets.iter().enumerate() {
+            if y.dtype() == DType::BF16 {
+                bf_mask |= 1 << s;
+            }
+            groups += w.rows.div_ceil(rows_per_tg);
+        }
+        let mut bindings = vec![tx.binding()];
+        for s in 0..4 {
+            bindings.push(sets.get(s).map_or(tx.binding(), |(w, _)| w.t.binding()));
+        }
+        for s in 0..4 {
+            bindings.push(sets.get(s).map_or(tx.binding(), |(_, y)| y.binding()));
+        }
+        let rb = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.row_bytes));
+        let rn = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
+        let p_k = u32_bytes(k);
+        let (p_rb0, p_rb1, p_rb2, p_rb3) = (rb(0), rb(1), rb(2), rb(3));
+        let (p_r0, p_r1, p_r2, p_r3) = (rn(0), rn(1), rn(2), rn(3));
+        let p_xs = u32_bytes(x_row_stride);
+        let p_ys = u32_bytes(0);
+        let p_bf = u32_bytes(bf_mask);
+        let p_sp = u32_bytes(1);
+        let params: [&[u8]; 13] = [
+            &p_k, &p_rb0, &p_rb1, &p_rb2, &p_rb3, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs,
+            &p_ys, &p_bf, &p_sp,
+        ];
+        let pipe = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+        run(&ctx, |p| {
+            p.dispatch_at(
+                &pipe,
+                &bindings,
+                &params,
+                Grid::Threadgroups {
+                    groups: (groups, 1, 1),
+                    threadgroup: (tg_threads, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+    };
+
+    const R2_NAMES: [&str; 8] = [
+        "qg_g16_gemv_q5_k_k4_i8_r2_m1",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m2",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m3",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m4",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m5",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m6",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m7",
+        "qg_g16_gemv_q5_k_k4_i8_r2_m8",
+    ];
+    for cols in [256usize, 512, 2560, 4096] {
+        let ns = [1usize, 35, 131];
+        let raw0 = random_blocks(&mut rng, GgmlType::Q5K, ns[0] * cols);
+        let raw1 = random_blocks(&mut rng, GgmlType::Q5K, ns[1] * cols);
+        let raw2 = random_blocks(&mut rng, GgmlType::Q5K, ns[2] * cols);
+        let w0 = QWeight::from_bytes(&ctx, &raw0, GgmlType::Q5K, cols, ns[0]).unwrap();
+        let w1 = QWeight::from_bytes(&ctx, &raw1, GgmlType::Q5K, cols, ns[1]).unwrap();
+        let w2 = QWeight::from_bytes(&ctx, &raw2, GgmlType::Q5K, cols, ns[2]).unwrap();
+        let c0 = decode(GgmlType::Q5K, &raw0);
+        let c1 = decode(GgmlType::Q5K, &raw1);
+        let c2 = decode(GgmlType::Q5K, &raw2);
+        let (x_all, tx_all) = bf16_input(&ctx, &mut rng, 8 * cols);
+        let mut row0_ref: Option<Vec<u32>> = None;
+
+        // Also build a strided X (stride = cols + 4, non-multiple of 8) to
+        // exercise the unaligned U32x2RO fallback in `qg16_load_x16`.
+        let stride = cols + 4;
+        let mut x_strided = vec![0.0f32; 8 * stride];
+        for r in 0..8 {
+            x_strided[r * stride..r * stride + cols]
+                .copy_from_slice(&x_all[r * cols..(r + 1) * cols]);
+        }
+        let tx_strided =
+            Tensor::from_f32_as_bf16(&ctx, &x_strided, &[8 * stride]).unwrap();
+
+        for m in 1..=8usize {
+            let x = &x_all[..m * cols];
+            let tx = tx_all.view(0, &[m * cols]).unwrap();
+            let e0 = expect_rows(&c0, cols, ns[0], x, m);
+            let e1 = expect_rows(&c1, cols, ns[1], x, m);
+            let e2 = expect_rows(&c2, cols, ns[2], x, m);
+
+            let (name, rpt, tg) = (R2_NAMES[m - 1], 4usize, 64usize);
+            let y_single = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+            dispatch_k4_i8(name, rpt, tg, &tx, &[(&w1, &y_single)], cols, cols);
+            let got_single = y_single.to_f32().unwrap();
+            assert_close(&got_single, &e1, 1e-4, 1e-4);
+
+            // Unaligned x_row_stride must match contiguous dispatch bit-for-bit.
+            let y_strided = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+            let txs = tx_strided.view(0, &[m * stride]).unwrap();
+            dispatch_k4_i8(name, rpt, tg, &txs, &[(&w1, &y_strided)], cols, stride);
+            assert_eq!(
+                y_strided.raw_bytes(),
+                y_single.raw_bytes(),
+                "{name} unaligned stride K={cols} m={m} differs"
+            );
+
+            if m >= 2 {
+                for sg in [4usize, 8] {
+                    let y_sg = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+                    dispatch_k4_i8(
+                        name,
+                        2 * sg,
+                        32 * sg,
+                        &tx,
+                        &[(&w1, &y_sg)],
+                        cols,
+                        cols,
+                    );
+                    assert_eq!(
+                        y_sg.raw_bytes(),
+                        y_single.raw_bytes(),
+                        "{name} sg={sg} K={cols} m={m} differs from sg=2"
+                    );
+                }
+            }
+
+            let bits: Vec<u32> =
+                got_single[..ns[1]].iter().map(|v| v.to_bits()).collect();
+            match &row0_ref {
+                Some(prev) => assert_eq!(&bits, prev, "{name} K={cols} m={m} row0"),
+                None => row0_ref = Some(bits),
+            }
+
+            // Without matrix units, routed `gemv_sets` (including tiny N = 1
+            // and K = 4096 split == 8) must select `q5_k_k4_i8_r2` and match
+            // direct dispatch bit-for-bit.
+            if g16_kernels_enabled() && !ctx.matrix_units() {
+                let y_routed = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+                run(&ctx, |p| {
+                    gemv_sets(&ctx, p, &tx, &[(&w1, &y_routed)], m, cols, None)
+                        .unwrap();
+                });
+                assert_eq!(
+                    y_routed.raw_bytes(),
+                    y_single.raw_bytes(),
+                    "Q5_K gemv_sets K={cols} m={m} did not match k4_i8_r2"
+                );
+                let y_n1 = Tensor::zeros(&ctx, &[m * ns[0]], DType::F32).unwrap();
+                run(&ctx, |p| {
+                    gemv_sets(&ctx, p, &tx, &[(&w0, &y_n1)], m, cols, None).unwrap();
+                });
+                assert_close(&y_n1.to_f32().unwrap(), &e0, 1e-4, 1e-4);
+            }
+
+            let y0 = Tensor::zeros(&ctx, &[m * ns[0]], DType::BF16).unwrap();
+            let y1 = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+            let y2 = Tensor::zeros(&ctx, &[m * ns[2]], DType::BF16).unwrap();
+            dispatch_k4_i8(
+                name,
+                rpt,
+                tg,
+                &tx,
+                &[(&w0, &y0), (&w1, &y1), (&w2, &y2)],
+                cols,
+                cols,
+            );
+            assert_close(&y0.to_f32().unwrap(), &e0, 1e-3, 8e-3);
+            assert_eq!(y1.raw_bytes(), y_single.raw_bytes());
+            assert_close(&y2.to_f32().unwrap(), &e2, 1e-3, 8e-3);
+        }
+    }
+
+    // Exact zero-weight cancellation with bit 4 (`qh`) set:
+    // d = dm = 65504, sc0 = 1, m0 = 19, q = 3 | 16 = 19 -> w = 0.0 exactly.
+    let mut blk = vec![0u8; 176];
+    let f16_max = half::f16::from_f32(65504.0).to_le_bytes();
+    blk[0..2].copy_from_slice(&f16_max);
+    blk[2..4].copy_from_slice(&f16_max);
+    blk[4] = 1;
+    blk[8] = 19;
+    blk[16..48].fill(0x01);
+    blk[48..80].fill(0x03);
+    let w_zero = QWeight::from_bytes(&ctx, &blk, GgmlType::Q5K, 256, 1).unwrap();
+    let mut x_cancel = vec![0.0f32; 256];
+    x_cancel[0] = 128.0;
+    x_cancel[4] = 2.0f32.powi(-17);
+    let tx_cancel = Tensor::from_f32_as_bf16(&ctx, &x_cancel, &[256]).unwrap();
+    let y_cancel = Tensor::zeros(&ctx, &[1], DType::F32).unwrap();
+    dispatch_k4_i8(R2_NAMES[0], 4, 64, &tx_cancel, &[(&w_zero, &y_cancel)], 256, 256);
+    assert_eq!(
+        y_cancel.to_f32().unwrap()[0],
+        0.0,
+        "Q5_K k4_i8_r2 must cancel zero weights exactly"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn g16_gemv_q6_k_k4_i8_matches_cpu_and_invariant_m1_to_m8() {
+    let ctx = ctx();
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(4079);
+    let expect_rows = |c: &[f32], cols: usize, n_rows: usize, x: &[f32], m: usize| {
+        let mut e = Vec::with_capacity(m * n_rows);
+        for i in 0..m {
+            let xi = &x[i * cols..(i + 1) * cols];
+            for n in 0..n_rows {
+                e.push(dot(&c[n * cols..(n + 1) * cols], xi));
+            }
+        }
+        e
+    };
+    let dispatch_k4_i8 = |name: &'static str,
+                          rows_per_tg: usize,
+                          tg_threads: usize,
+                          tx: &Tensor,
+                          sets: &[(&QWeight, &Tensor)],
+                          k: usize,
+                          x_row_stride: usize| {
+        let mut groups = 0usize;
+        let mut bf_mask = 0usize;
+        for (s, &(w, y)) in sets.iter().enumerate() {
+            if y.dtype() == DType::BF16 {
+                bf_mask |= 1 << s;
+            }
+            groups += w.rows.div_ceil(rows_per_tg);
+        }
+        let mut bindings = vec![tx.binding()];
+        for s in 0..4 {
+            bindings.push(sets.get(s).map_or(tx.binding(), |(w, _)| w.t.binding()));
+        }
+        for s in 0..4 {
+            bindings.push(sets.get(s).map_or(tx.binding(), |(_, y)| y.binding()));
+        }
+        let rb = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.row_bytes));
+        let rn = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
+        let p_k = u32_bytes(k);
+        let (p_rb0, p_rb1, p_rb2, p_rb3) = (rb(0), rb(1), rb(2), rb(3));
+        let (p_r0, p_r1, p_r2, p_r3) = (rn(0), rn(1), rn(2), rn(3));
+        let p_xs = u32_bytes(x_row_stride);
+        let p_ys = u32_bytes(0);
+        let p_bf = u32_bytes(bf_mask);
+        let p_sp = u32_bytes(1);
+        let params: [&[u8]; 13] = [
+            &p_k, &p_rb0, &p_rb1, &p_rb2, &p_rb3, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs,
+            &p_ys, &p_bf, &p_sp,
+        ];
+        let pipe = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+        run(&ctx, |p| {
+            p.dispatch_at(
+                &pipe,
+                &bindings,
+                &params,
+                Grid::Threadgroups {
+                    groups: (groups, 1, 1),
+                    threadgroup: (tg_threads, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+    };
+
+    const R2_NAMES: [&str; 8] = [
+        "qg_g16_gemv_q6_k_k4_i8_r2_m1",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m2",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m3",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m4",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m5",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m6",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m7",
+        "qg_g16_gemv_q6_k_k4_i8_r2_m8",
+    ];
+    for cols in [256usize, 512, 2560, 4096] {
+        let ns = [1usize, 35, 131];
+        let raw0 = random_blocks(&mut rng, GgmlType::Q6K, ns[0] * cols);
+        let raw1 = random_blocks(&mut rng, GgmlType::Q6K, ns[1] * cols);
+        let raw2 = random_blocks(&mut rng, GgmlType::Q6K, ns[2] * cols);
+        let w0 = QWeight::from_bytes(&ctx, &raw0, GgmlType::Q6K, cols, ns[0]).unwrap();
+        let w1 = QWeight::from_bytes(&ctx, &raw1, GgmlType::Q6K, cols, ns[1]).unwrap();
+        let w2 = QWeight::from_bytes(&ctx, &raw2, GgmlType::Q6K, cols, ns[2]).unwrap();
+        let c0 = decode(GgmlType::Q6K, &raw0);
+        let c1 = decode(GgmlType::Q6K, &raw1);
+        let c2 = decode(GgmlType::Q6K, &raw2);
+        let (x_all, tx_all) = bf16_input(&ctx, &mut rng, 8 * cols);
+        let mut row0_ref: Option<Vec<u32>> = None;
+
+        let stride = cols + 4;
+        let mut x_strided = vec![0.0f32; 8 * stride];
+        for r in 0..8 {
+            x_strided[r * stride..r * stride + cols]
+                .copy_from_slice(&x_all[r * cols..(r + 1) * cols]);
+        }
+        let tx_strided =
+            Tensor::from_f32_as_bf16(&ctx, &x_strided, &[8 * stride]).unwrap();
+
+        for m in 1..=8usize {
+            let x = &x_all[..m * cols];
+            let tx = tx_all.view(0, &[m * cols]).unwrap();
+            let e0 = expect_rows(&c0, cols, ns[0], x, m);
+            let e1 = expect_rows(&c1, cols, ns[1], x, m);
+            let e2 = expect_rows(&c2, cols, ns[2], x, m);
+
+            let (name, rpt, tg) = (R2_NAMES[m - 1], 4usize, 64usize);
+            let y_single = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+            dispatch_k4_i8(name, rpt, tg, &tx, &[(&w1, &y_single)], cols, cols);
+            let got_single = y_single.to_f32().unwrap();
+            assert_close(&got_single, &e1, 1e-4, 1e-4);
+
+            let y_strided = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+            let txs = tx_strided.view(0, &[m * stride]).unwrap();
+            dispatch_k4_i8(name, rpt, tg, &txs, &[(&w1, &y_strided)], cols, stride);
+            assert_eq!(
+                y_strided.raw_bytes(),
+                y_single.raw_bytes(),
+                "{name} unaligned stride K={cols} m={m} differs"
+            );
+
+            if m >= 2 {
+                for sg in [4usize, 8] {
+                    let y_sg = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+                    dispatch_k4_i8(
+                        name,
+                        2 * sg,
+                        32 * sg,
+                        &tx,
+                        &[(&w1, &y_sg)],
+                        cols,
+                        cols,
+                    );
+                    assert_eq!(
+                        y_sg.raw_bytes(),
+                        y_single.raw_bytes(),
+                        "{name} sg={sg} K={cols} m={m} differs from sg=2"
+                    );
+                }
+            }
+
+            let bits: Vec<u32> =
+                got_single[..ns[1]].iter().map(|v| v.to_bits()).collect();
+            match &row0_ref {
+                Some(prev) => assert_eq!(&bits, prev, "{name} K={cols} m={m} row0"),
+                None => row0_ref = Some(bits),
+            }
+
+            if g16_kernels_enabled() && !ctx.matrix_units() {
+                let y_routed = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+                run(&ctx, |p| {
+                    gemv_sets(&ctx, p, &tx, &[(&w1, &y_routed)], m, cols, None)
+                        .unwrap();
+                });
+                assert_eq!(
+                    y_routed.raw_bytes(),
+                    y_single.raw_bytes(),
+                    "Q6_K gemv_sets K={cols} m={m} did not match k4_i8_r2"
+                );
+                let y_n1 = Tensor::zeros(&ctx, &[m * ns[0]], DType::F32).unwrap();
+                run(&ctx, |p| {
+                    gemv_sets(&ctx, p, &tx, &[(&w0, &y_n1)], m, cols, None).unwrap();
+                });
+                assert_close(&y_n1.to_f32().unwrap(), &e0, 1e-4, 1e-4);
+            }
+
+            let y0 = Tensor::zeros(&ctx, &[m * ns[0]], DType::BF16).unwrap();
+            let y1 = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+            let y2 = Tensor::zeros(&ctx, &[m * ns[2]], DType::BF16).unwrap();
+            dispatch_k4_i8(
+                name,
+                rpt,
+                tg,
+                &tx,
+                &[(&w0, &y0), (&w1, &y1), (&w2, &y2)],
+                cols,
+                cols,
+            );
+            assert_close(&y0.to_f32().unwrap(), &e0, 1e-3, 8e-3);
+            assert_eq!(y1.raw_bytes(), y_single.raw_bytes());
+            assert_close(&y2.to_f32().unwrap(), &e2, 1e-3, 8e-3);
+        }
+    }
+
+    // Exact zero weight (`q = 32 -> q - 32 = 0`) and scale-before-product
+    // non-overflow on `X[0] = 2^126`:
+    // row 0: all codes = 32 (`ql = 0`, `qh = 0xaa`), d = 1.0 -> exact 0.0;
+    // row 1: element 0 has `q = 63` (`q - 32 = 31`), d = 2^-14, sc = 1 -> 31 * 2^112.
+    let mut blks = vec![0u8; 2 * 210];
+    let f16_one = half::f16::from_f32(1.0).to_le_bytes();
+    let f16_small = half::f16::from_f32(2.0f32.powi(-14)).to_le_bytes();
+    blks[128..192].fill(0xaa);
+    blks[192..208].fill(1);
+    blks[208..210].copy_from_slice(&f16_one);
+    blks[210 + 128..210 + 192].fill(0xaa);
+    blks[210] = 0x0f;
+    blks[210 + 128] = 0xab; // bits 0..1 = 3 -> q[0] = 15 | 48 = 63
+    blks[210 + 192..210 + 208].fill(1);
+    blks[210 + 208..210 + 210].copy_from_slice(&f16_small);
+    let w_edge = QWeight::from_bytes(&ctx, &blks, GgmlType::Q6K, 256, 2).unwrap();
+    let mut x_edge = vec![0.0f32; 256];
+    x_edge[0] = 2.0f32.powi(126);
+    let tx_edge = Tensor::from_f32_as_bf16(&ctx, &x_edge, &[256]).unwrap();
+    let y_edge = Tensor::zeros(&ctx, &[2], DType::F32).unwrap();
+    dispatch_k4_i8(R2_NAMES[0], 4, 64, &tx_edge, &[(&w_edge, &y_edge)], 256, 256);
+    let edge_got = y_edge.to_f32().unwrap();
+    assert_eq!(edge_got[0], 0.0, "Q6_K k4_i8_r2 q=32 must return exact 0.0");
+    let expect1 = 31.0 * 2.0f32.powi(112);
+    assert!(
+        edge_got[1].is_finite() && (edge_got[1] - expect1).abs() <= expect1 * 1e-5,
+        "Q6_K k4_i8_r2 scale-before-product overflow: got {}, expect {expect1}",
+        edge_got[1]
     );
 }
 

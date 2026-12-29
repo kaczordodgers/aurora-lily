@@ -817,9 +817,23 @@ impl GgufLoader<'_> {
 
 impl GgufLoader<'_> {
     fn hc(&self, prefix: &str, side: &str, inject: bool) -> Result<HcW> {
+        self.hc_from(prefix, side, inject, &|name| self.m.q(name))
+    }
+
+    /// [`Self::hc`] with its projections loaded by `load`.
+    fn hc_from(
+        &self,
+        prefix: &str,
+        side: &str,
+        inject: bool,
+        load: &dyn Fn(&str) -> Result<QWeight>,
+    ) -> Result<HcW> {
+        let linear = |name: &str| -> Result<LinearWeights> {
+            Ok(LinearWeights::Gguf(GgufLinear { parts: vec![load(name)?] }))
+        };
         let merged = format!("{prefix}{side}_down_inject.weight");
         let (down, inj) = if inject && self.g.tensor(&merged).is_some() {
-            let di = self.m.q(&merged)?;
+            let di = load(&merged)?;
             let lr = self.cfg.hc_lowrank;
             let g = self.cfg.hc_count;
             let d = LinearWeights::Gguf(GgufLinear {
@@ -830,12 +844,9 @@ impl GgufLoader<'_> {
             });
             (d, Some(i))
         } else {
-            let d = mapped_linear(self.m, &[&format!("{prefix}{side}_down.weight")])?;
+            let d = linear(&format!("{prefix}{side}_down.weight"))?;
             let i = if inject {
-                Some(mapped_linear(
-                    self.m,
-                    &[&format!("{prefix}{side}_inject.weight")],
-                )?)
+                Some(linear(&format!("{prefix}{side}_inject.weight"))?)
             } else {
                 None
             };
@@ -848,7 +859,7 @@ impl GgufLoader<'_> {
                 &format!("{prefix}{side}_norm.weight"),
             )?,
             down,
-            up: mapped_linear(self.m, &[&format!("{prefix}{side}_up.weight")])?,
+            up: linear(&format!("{prefix}{side}_up.weight"))?,
             inject: inj,
         })
     }
@@ -1241,6 +1252,42 @@ impl GgufLoader<'_> {
         })
     }
 
+    /// Converts a small Q4_K weight of the MTP layer to Q8_0, so that the draft
+    /// pass takes the fused Q8_0 HC kernels and the Q8_0 GEMVs. The second
+    /// rounding touches proposals only: the target verifies every one of them.
+    /// `None` keeps the mapped tensor, for other types and under `--lora`.
+    fn mtp_q8_0(&self, name: &str) -> Result<Option<QWeight>> {
+        let t = self.g.require(name)?;
+        if t.ty != GgmlType::Q4K
+            || !t.row_len().is_multiple_of(32)
+            || self.lora.is_some()
+        {
+            return Ok(None);
+        }
+        let rows = t.rows();
+        let cols = t.row_len();
+        let rb = (cols / 32) * 34;
+        let mut out = vec![0u8; rows * rb];
+        let chunk = 256usize;
+        for r0 in (0..rows).step_by(chunk) {
+            let r1 = (r0 + chunk).min(rows);
+            let f32s = self.g.read_rows_f32(t, r0..r1)?;
+            for (local_r, row_f32) in f32s.chunks_exact(cols).enumerate() {
+                let dst_off = (r0 + local_r) * rb;
+                quantize_q8_0_row(row_f32, &mut out[dst_off..dst_off + rb]);
+            }
+        }
+        let buf = Tensor::from_bytes(self.ctx, &out, &[out.len()], DType::I8)?;
+        Ok(Some(QWeight::new(buf, GgmlType::Q8_0, cols, rows)?))
+    }
+
+    fn hc_mtp(&self, prefix: &str, side: &str, inject: bool) -> Result<HcW> {
+        self.hc_from(prefix, side, inject, &|name| match self.mtp_q8_0(name)? {
+            Some(w) => Ok(w),
+            None => self.m.q(name),
+        })
+    }
+
     fn mtp(&self, il: usize) -> Result<MtpW> {
         let b = format!("blk.{il}.");
         let h = self.cfg.hidden_size;
@@ -1281,12 +1328,24 @@ impl GgufLoader<'_> {
             up_exps: d("ffn_up_exps.weight"),
             down_exps: d("ffn_down_exps.weight"),
         };
+        let mut attn = self.attn(&b, &names)?;
+        if let Some(w) = self.mtp_q8_0(&names.o)? {
+            attn.o_proj = LinearWeights::Gguf(GgufLinear {
+                parts: vec![self.repack_if_eligible(w)?],
+            });
+        }
+        let mut ffn = self.ffn(&b, &names, None)?;
+        if let Some(w) = self.mtp_q8_0(&d("ffn_down_shexp.weight"))? {
+            ffn.shared.down_proj = LinearWeights::Gguf(GgufLinear {
+                parts: vec![self.repack_if_eligible(w)?],
+            });
+        }
         let layer = LayerW {
             ple: None,
-            attn_hc: self.hc(&b, "hc_attn", true)?,
-            mixer: MixerW::Attn(Box::new(self.attn(&b, &names)?)),
-            mlp_hc: self.hc(&b, "hc_ffn", true)?,
-            ffn: self.ffn(&b, &names, None)?,
+            attn_hc: self.hc_mtp(&b, "hc_attn", true)?,
+            mixer: MixerW::Attn(Box::new(attn)),
+            mlp_hc: self.hc_mtp(&b, "hc_ffn", true)?,
+            ffn,
         };
         Ok(MtpW {
             norm_embedding: unfold_norm(
@@ -1302,7 +1361,7 @@ impl GgufLoader<'_> {
             fc_embedding: column_view(0)?,
             fc_hidden: column_view(half)?,
             layer,
-            mixer: self.hc(&b, "nextn.hc_head", false)?,
+            mixer: self.hc_mtp(&b, "nextn.hc_head", false)?,
             lm_head: None,
         })
     }
@@ -2608,7 +2667,12 @@ impl Qwen4ExpGraphExec {
                                 fixed_resident_bytes: ane_budget
                                     .resident_bytes
                                     .saturating_add(ane_budget.scratch_reserve),
-                                kv_reserved_bytes: plan_session,
+                                // The slab is what `plan_session` leaves over
+                                // (`plan_gguf_expert_buckets`), so the K/V has its
+                                // room outside it. A reserve here would take the
+                                // same bytes from the slab again and evict experts
+                                // as the K/V grows, without freeing any memory.
+                                kv_reserved_bytes: 0,
                                 // Vision headroom stays 0 until `prefill.rs`
                                 // wires vision borrow guards around image encoding.
                                 vision_reserved_bytes: 0,

@@ -13,7 +13,8 @@ grouped-MoE dequant, subgroup gated RMSNorm, spill-free tiled PLE conv1d,
 128B-coalesced decode GEMVs, 1-row `Q8_0` / fused BF16 hyper-connection reads,
 and register-resident 256-TG GDN decode) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using direct-FP16
 half-block fused-dequant dense prefill GEMMs, single-pass 32×128 grouped-MoE
-prefill GEMMs, 8-lanes/row decode GEMVs, shared-LUT IQ MoE decode, 2-row
+prefill GEMMs, 8-lanes/row decode GEMVs (with `shaderInt8`, an INT8 kernel of two
+rows per subgroup for `Q4_K`, `Q5_K`, and `Q6_K`), shared-LUT IQ MoE decode, 2-row
 `Q8_0` / parallel-epilogue `K`-quant hyper-connection reads, and automatic
 Linux `accel/ane` ABI v3 `dma-buf` + `SYNC_FD` dense prefill offload on
 H16/H17 ANE devices, all with zero `BFloat16TypeKHR` or
@@ -110,7 +111,14 @@ type into contiguous GPU slabs (3 buckets for `UD-IQ1_M`), and cold experts are
 read on demand via parallel positioned I/O (`pread`). If the kernel enforces a
 tighter runtime allocation cap than reported, the loader binary-searches the
 largest slab that fits before reading anything from disk. Pass
-`--memory-limit-gb` or `LILY_EXPERT_SLOTS` to override it.
+`--memory-limit-gb` or `LILY_EXPERT_SLOTS` to override it. The slab is sized after
+the K/V of the planned session, so a growing K/V does not evict experts.
+
+The small `Q4_K` weights of the MTP layer (hyper-connections, attention output, and
+the shared expert's down projection) are converted to `Q8_0` in GPU memory at load,
+which gives the draft pass the fused `Q8_0` kernels. This can change which tokens
+are proposed; the target still verifies every one of them.
+With `--lora` they stay `Q4_K`.
 
 ```sh
 # 16 GB tier (UD-IQ1_M, auto-fits ~11.2 GB GPU allocation out of the box)

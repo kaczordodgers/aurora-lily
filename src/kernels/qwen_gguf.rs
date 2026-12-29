@@ -534,9 +534,9 @@ fn q4k_gemv_mode() -> Q4kGemvMode {
     })
 }
 
-/// Subgroups per workgroup for `qg_g16_gemv_q4_k_k4_i8_r2_m*` (`LILY_QG_Q4K_SG`:
-/// `1`, `2`, `4`, or `8`; defaults to `4` on 80-core M5 Ultra for `m >= 2`
-/// and `total_rows >= 256`, and `2` otherwise).
+/// Subgroups per workgroup for `qg_g16_gemv_q{4,5,6}_k_k4_i8_r2_m*`
+/// (`LILY_QG_Q4K_SG`: `1`, `2`, `4`, or `8`; defaults to `4` on 80-core M5 Ultra
+/// for `m >= 2` and `total_rows >= 256`, and `2` otherwise).
 fn q4k_r2_sg(is_m5_ultra: bool, m: usize, total_rows: usize) -> usize {
     static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
@@ -587,6 +587,25 @@ fn q8_gemv_sg(r: Q8GemvR) -> usize {
     })
 }
 
+/// Whether GPUs without matrix units run `ty` GEMVs on the INT8 `k4_i8_r2`
+/// kernels. They take every row count and output width, where the other G16
+/// kernels leave few long rows to the generic `qg_gemv_*`.
+fn g16_k4_i8_eligible(
+    ty: GgmlType,
+    k: usize,
+    shader_int8: bool,
+    matrix_units: bool,
+) -> bool {
+    shader_int8
+        && !matrix_units
+        && k.is_multiple_of(256)
+        && match ty {
+            GgmlType::Q4K => q4k_gemv_mode() == Q4kGemvMode::K4I8R2,
+            GgmlType::Q5K | GgmlType::Q6K => true,
+            _ => false,
+        }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn g16_gemv_name(
     ty: GgmlType,
@@ -612,7 +631,7 @@ fn g16_gemv_name(
             ]
         };
     }
-    const NAMES: [[Option<&str>; GEMV_MAX_ROWS_WIDE]; 16] = [
+    const NAMES: [[Option<&str>; GEMV_MAX_ROWS_WIDE]; 18] = [
         rows8!("q4_k"),
         rows8!("q5_k"),
         rows8!("q6_k"),
@@ -647,6 +666,8 @@ fn g16_gemv_name(
         rows8!("q8_0_r1_i8"),
         rows8!("q8_0_r2_i8"),
         rows8!("q4_k_k4_i8_r2"),
+        rows8!("q5_k_k4_i8_r2"),
+        rows8!("q6_k_k4_i8_r2"),
     ];
     let (t, rows_per_tg, tg_threads) = match ty {
         GgmlType::Q4K if k.is_multiple_of(256) && matrix_units => match q4k_gemv_mode()
@@ -663,11 +684,23 @@ fn g16_gemv_name(
                 }
             }
         },
+        GgmlType::Q4K if g16_k4_i8_eligible(ty, k, shader_int8, matrix_units) => {
+            let sg = q4k_r2_sg(is_m5_ultra, m, total_rows);
+            (15, 2 * sg, 32 * sg)
+        }
         GgmlType::Q4K if k.is_multiple_of(256) && !matrix_units && m <= 4 => {
             (9, 64, 128)
         }
         GgmlType::Q4K if k.is_multiple_of(256) => (8, 16, 32),
+        GgmlType::Q5K if g16_k4_i8_eligible(ty, k, shader_int8, matrix_units) => {
+            let sg = q4k_r2_sg(is_m5_ultra, m, total_rows);
+            (16, 2 * sg, 32 * sg)
+        }
         GgmlType::Q5K if k.is_multiple_of(256) => (1, 32, 256),
+        GgmlType::Q6K if g16_k4_i8_eligible(ty, k, shader_int8, matrix_units) => {
+            let sg = q4k_r2_sg(is_m5_ultra, m, total_rows);
+            (17, 2 * sg, 32 * sg)
+        }
         GgmlType::Q6K if k.is_multiple_of(256) => (2, 32, 256),
         GgmlType::Q8_0 if k.is_multiple_of(32) && shader_int8 && total_rows >= 16 => {
             let r = q8_gemv_r();
@@ -796,7 +829,8 @@ fn gemv_supports_g16_wide(
         && ctx.shader_int8()
         && total_rows >= 16
         && k.is_multiple_of(32);
-    (split == 1 || allow_r4_i8)
+    let allow_k4_i8 = g16_k4_i8_eligible(ty, k, ctx.shader_int8(), ctx.matrix_units());
+    (split == 1 || allow_r4_i8 || allow_k4_i8)
         && g16_gemv_name(
             ty,
             k,
@@ -1026,14 +1060,15 @@ pub fn gemv_sets_groups_x(
             .iter()
             .filter(|(w, _)| w.ty == GgmlType::F32)
             .all(|(w, _)| w.t.binding().1.is_multiple_of(16));
-    let sel_ty = if mixed_q8_bf16 || mixed_q8_f32 { GgmlType::Q8_0 } else { w0.ty };
-    let r4_q8_ok = sel_ty == GgmlType::Q8_0
-        && ctx.shader_int8()
-        && !(mixed_q8_bf16 || mixed_q8_f32)
-        && total_rows >= 16;
+    let mixed_q8 = mixed_q8_bf16 || mixed_q8_f32;
+    let sel_ty = if mixed_q8 { GgmlType::Q8_0 } else { w0.ty };
+    let r4_q8_ok =
+        sel_ty == GgmlType::Q8_0 && ctx.shader_int8() && !mixed_q8 && total_rows >= 16;
+    let k4_i8_ok = !mixed_q8
+        && g16_k4_i8_eligible(sel_ty, k, ctx.shader_int8(), ctx.matrix_units());
     let g16_sel = if g16_kernels_enabled()
-        && (split == 1 || r4_q8_ok)
-        && (total_rows >= 32 || r4_q8_ok || m > GEMV_MAX_ROWS)
+        && (split == 1 || r4_q8_ok || k4_i8_ok)
+        && (total_rows >= 32 || r4_q8_ok || k4_i8_ok || m > GEMV_MAX_ROWS)
         && ctx.max_workgroup_invocations() >= 256
         && x_row_stride.is_multiple_of(4)
         && x.binding().1.is_multiple_of(4)
@@ -1579,9 +1614,11 @@ fn gemv_sets_inner(
     let sel_ty = if mixed_q8 { GgmlType::Q8_0 } else { w0.ty };
     let r4_q8_ok =
         sel_ty == GgmlType::Q8_0 && ctx.shader_int8() && !mixed_q8 && total_rows >= 16;
+    let k4_i8_ok = !mixed_q8
+        && g16_k4_i8_eligible(sel_ty, k, ctx.shader_int8(), ctx.matrix_units());
     let g16_sel = if g16_kernels_enabled()
-        && (split == 1 || r4_q8_ok)
-        && (total_rows >= 32 || r4_q8_ok || m > GEMV_MAX_ROWS)
+        && (split == 1 || r4_q8_ok || k4_i8_ok)
+        && (total_rows >= 32 || r4_q8_ok || k4_i8_ok || m > GEMV_MAX_ROWS)
         && ctx.max_workgroup_invocations() >= 256
         && x_row_stride.is_multiple_of(4)
         && x.binding().1.is_multiple_of(4)
@@ -3660,7 +3697,7 @@ fn verify_grouped_down_spec(ty: GgmlType) -> Option<(&'static str, usize)> {
         GgmlType::Iq2Xxs => ("qg_g16_moe_down_grouped_iq2_xxs", 64),
         GgmlType::Iq2Xs => ("qg_g16_moe_down_grouped_iq2_xs", 64),
         GgmlType::Iq2S => ("qg_g16_moe_down_grouped_iq2_s", 64),
-        GgmlType::Iq4Xs => ("qg_g16_moe_down_grouped_iq4_xs", 16),
+        GgmlType::Iq4Xs => ("qg_g16_moe_down_grouped_iq4_xs", 32),
         GgmlType::Q4K => ("qg_g16_moe_down_grouped_q4_k", 16),
         GgmlType::Q5K => ("qg_g16_moe_down_grouped_q5_k", 16),
         GgmlType::Q8_0 => ("qg_g16_moe_down_grouped_q8_0_i8", 16),
