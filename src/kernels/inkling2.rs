@@ -3802,8 +3802,11 @@ pub(crate) fn moe_down_rows(
             32 * DOWN_Q2_0_SUBGROUPS,
         )
     } else {
-        let tg =
-            if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4) { 128 } else { 256 };
+        let tg = if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Iq4Nl) {
+            128
+        } else {
+            256
+        };
         let q8_i8 = w.ty == GgmlType::Q8_0 && moe_q8_i8_enabled(ctx);
         (moe_down_sum_name(w.ty, q8_i8)?, h.div_ceil(8), tg)
     };
@@ -4640,7 +4643,7 @@ pub fn moe_down_m4_ex(
     let params: [&[u8]; 3] = [&b_h, &b_cols, &b_rb];
     let tg = match w.ty {
         GgmlType::Nvfp4 => 64,
-        GgmlType::Q8_0 => 128,
+        GgmlType::Q8_0 | GgmlType::Iq4Nl => 128,
         GgmlType::Q2_0 => 32 * (8 / DOWN_M4_Q2_0_ROWS),
         _ => 256,
     };

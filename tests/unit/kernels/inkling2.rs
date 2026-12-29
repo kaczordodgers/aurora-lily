@@ -1283,6 +1283,12 @@ fn iq2_xxs_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
     check_expert_prefix_types(GgmlType::Iq2Xxs, GgmlType::Q2_0, 2304, 1152);
 }
 
+/// Inkling 2 Mini expert shapes with IQ2_XXS gate/up and IQ4_NL down.
+#[test]
+fn iq2_xxs_iq4_nl_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix_types(GgmlType::Iq2Xxs, GgmlType::Iq4Nl, 2304, 1152);
+}
+
 /// Inkling 2 Mini expert shapes with IQ1_S gate/up and Q2_0 down.
 #[test]
 fn iq1_s_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
@@ -4448,107 +4454,112 @@ fn moe_iq2_iq1_q2_0_fused_and_m4_match_cpu() {
         }
     }
 
-    // 2. Q2_0 down_sum (K_exp = 8 and K_exp = 4) and down_m4 (partial H = 69,
+    // 2. Q2_0 and IQ4_NL down_sum (K_exp = 8 and K_exp = 4) and down_m4 (partial H = 69,
     //    cnt = 1..5, normal / > 256 / < 1e-3 activations).
     let (dn_h, dn_k, dn_exp) = (69usize, 192usize, 10usize);
-    let (_raw, dn_f32, q_dn) =
-        make_qweight(&mut rng, GgmlType::Q2_0, dn_k, dn_exp * dn_h);
-    let dn_sc = f32s(&mut rng, dn_exp, 0.5, 1.5);
-    let tdn_sc = Tensor::from_f32(&ctx, &dn_sc, &[dn_exp]).unwrap();
-    for dk in [8usize, 4usize] {
-        let dr = 6usize;
-        let drk = dr * dk;
-        let mut dids = Vec::with_capacity(drk);
-        let mut dw = Vec::with_capacity(drk);
-        for r in 0..dr {
-            for k in 0..dk {
-                // Ensure expert 0 gets 6 rows (cnt > 4), expert 1 gets 4, etc.
-                let e = if k == 0 {
-                    0
-                } else if k == 1 && r < 4 {
-                    1
-                } else {
-                    ((r + k) % dn_exp) as u32
-                };
-                dids.push(e);
-                dw.push(rng.gen_range(0.1f32..1.0));
-            }
-        }
-        let tdids =
-            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&dids), &[drk], DType::U32)
-                .unwrap();
-        let tdw = Tensor::from_f32(&ctx, &dw, &[drk]).unwrap();
-        let d_sorted = Tensor::zeros(&ctx, &[drk], DType::U32).unwrap();
-        let d_tiles = Tensor::zeros(&ctx, &[drk * 4], DType::U32).unwrap();
-        let d_ntiles = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
-
-        for (scale, atol, rtol) in
-            [(1.0f32, 1e-3f32, 1e-3f32), (300.0, 5e-1, 1e-3), (5e-5, 1e-8, 1e-3)]
-        {
-            let x = f32s(&mut rng, drk * dn_k, -scale, scale);
-            let tx = Tensor::from_f32(&ctx, &x, &[drk, dn_k]).unwrap();
-            let f_out = Tensor::zeros(&ctx, &[dr, dn_h], DType::F32).unwrap();
-            let m4_down = Tensor::zeros(&ctx, &[drk, dn_h], DType::F32).unwrap();
-            let m4_out = Tensor::zeros(&ctx, &[dr, dn_h], DType::F32).unwrap();
-            run(&ctx, |p| {
-                moe_down_sum(
-                    &ctx,
-                    p,
-                    &tx,
-                    &q_dn,
-                    &tdids,
-                    &tdw,
-                    Some(&tdn_sc),
-                    &f_out,
-                    dr,
-                    dk,
-                    dn_h,
-                )
-                .unwrap();
-                moe_bucket(
-                    &ctx, p, &tdids, &d_sorted, &d_tiles, &d_ntiles, drk, dn_exp,
-                )
-                .unwrap();
-                p.memory_barrier().unwrap();
-                moe_down_m4(
-                    &ctx, p, &tx, &q_dn, &d_sorted, &d_tiles, &d_ntiles, &m4_down, drk,
-                    dn_h,
-                )
-                .unwrap();
-                p.memory_barrier().unwrap();
-                moe_sum(
-                    &ctx,
-                    p,
-                    &m4_down,
-                    &tdids,
-                    &tdw,
-                    Some(&tdn_sc),
-                    &m4_out,
-                    dr,
-                    dk,
-                    dn_h,
-                )
-                .unwrap();
-            });
-            let mut want = vec![0.0f32; dr * dn_h];
+    for dn_ty in [GgmlType::Q2_0, GgmlType::Iq4Nl] {
+        let (_raw, dn_f32, q_dn) = make_qweight(&mut rng, dn_ty, dn_k, dn_exp * dn_h);
+        let dn_sc = f32s(&mut rng, dn_exp, 0.5, 1.5);
+        let tdn_sc = Tensor::from_f32(&ctx, &dn_sc, &[dn_exp]).unwrap();
+        for dk in [8usize, 4usize] {
+            let dr = 6usize;
+            let drk = dr * dk;
+            let mut dids = Vec::with_capacity(drk);
+            let mut dw = Vec::with_capacity(drk);
             for r in 0..dr {
                 for k in 0..dk {
-                    let rk = r * dk + k;
-                    let e = dids[rk] as usize;
-                    let w_eff = dw[rk] * dn_sc[e];
-                    let xr = &x[rk * dn_k..(rk + 1) * dn_k];
-                    for o in 0..dn_h {
-                        let v: f32 = dn_f32[((e * dn_h + o) * dn_k)..][..dn_k]
-                            .iter()
-                            .zip(xr)
-                            .map(|(&a, &b)| a * b)
-                            .sum();
-                        want[r * dn_h + o] += w_eff * v;
-                    }
+                    // Ensure expert 0 gets 6 rows (cnt > 4), expert 1 gets 4, etc.
+                    let e = if k == 0 {
+                        0
+                    } else if k == 1 && r < 4 {
+                        1
+                    } else {
+                        ((r + k) % dn_exp) as u32
+                    };
+                    dids.push(e);
+                    dw.push(rng.gen_range(0.1f32..1.0));
                 }
             }
-            assert_close(&f_out.to_f32().unwrap(), &want, atol, rtol);
-            assert_close(&m4_out.to_f32().unwrap(), &want, atol, rtol);
+            let tdids = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&dids),
+                &[drk],
+                DType::U32,
+            )
+            .unwrap();
+            let tdw = Tensor::from_f32(&ctx, &dw, &[drk]).unwrap();
+            let d_sorted = Tensor::zeros(&ctx, &[drk], DType::U32).unwrap();
+            let d_tiles = Tensor::zeros(&ctx, &[drk * 4], DType::U32).unwrap();
+            let d_ntiles = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+
+            for (scale, atol, rtol) in
+                [(1.0f32, 1e-3f32, 1e-3f32), (300.0, 5e-1, 1e-3), (5e-5, 1e-8, 1e-3)]
+            {
+                let x = f32s(&mut rng, drk * dn_k, -scale, scale);
+                let tx = Tensor::from_f32(&ctx, &x, &[drk, dn_k]).unwrap();
+                let f_out = Tensor::zeros(&ctx, &[dr, dn_h], DType::F32).unwrap();
+                let m4_down = Tensor::zeros(&ctx, &[drk, dn_h], DType::F32).unwrap();
+                let m4_out = Tensor::zeros(&ctx, &[dr, dn_h], DType::F32).unwrap();
+                run(&ctx, |p| {
+                    moe_down_sum(
+                        &ctx,
+                        p,
+                        &tx,
+                        &q_dn,
+                        &tdids,
+                        &tdw,
+                        Some(&tdn_sc),
+                        &f_out,
+                        dr,
+                        dk,
+                        dn_h,
+                    )
+                    .unwrap();
+                    moe_bucket(
+                        &ctx, p, &tdids, &d_sorted, &d_tiles, &d_ntiles, drk, dn_exp,
+                    )
+                    .unwrap();
+                    p.memory_barrier().unwrap();
+                    moe_down_m4(
+                        &ctx, p, &tx, &q_dn, &d_sorted, &d_tiles, &d_ntiles, &m4_down,
+                        drk, dn_h,
+                    )
+                    .unwrap();
+                    p.memory_barrier().unwrap();
+                    moe_sum(
+                        &ctx,
+                        p,
+                        &m4_down,
+                        &tdids,
+                        &tdw,
+                        Some(&tdn_sc),
+                        &m4_out,
+                        dr,
+                        dk,
+                        dn_h,
+                    )
+                    .unwrap();
+                });
+                let mut want = vec![0.0f32; dr * dn_h];
+                for r in 0..dr {
+                    for k in 0..dk {
+                        let rk = r * dk + k;
+                        let e = dids[rk] as usize;
+                        let w_eff = dw[rk] * dn_sc[e];
+                        let xr = &x[rk * dn_k..(rk + 1) * dn_k];
+                        for o in 0..dn_h {
+                            let v: f32 = dn_f32[((e * dn_h + o) * dn_k)..][..dn_k]
+                                .iter()
+                                .zip(xr)
+                                .map(|(&a, &b)| a * b)
+                                .sum();
+                            want[r * dn_h + o] += w_eff * v;
+                        }
+                    }
+                }
+                assert_close(&f_out.to_f32().unwrap(), &want, atol, rtol);
+                assert_close(&m4_out.to_f32().unwrap(), &want, atol, rtol);
+            }
         }
     }
 }
@@ -7176,24 +7187,28 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
             call_bytes / t / 1e9
         );
     }
+    for dn_ty in [GgmlType::Q2_0, GgmlType::Iq4Nl] {
+        let dn = tiled(&mut rng, dn_ty, ff, n_exp * h);
+        let call_bytes = (k_exp * h * dn.row_bytes) as f64;
+        let t = best_of(
+            &|p| {
+                for ids in &decode_ids {
+                    moe_down_sum(
+                        &ctx, p, &mid1, &dn, ids, &exp_w, None, &out1, 1, k_exp, h,
+                    )
+                    .unwrap();
+                }
+            },
+            decode_ids.len(),
+        );
+        eprintln!(
+            "down {dn_ty:?} decode m=1: {:7.1} us {:6.1} GB/s",
+            t * 1e6,
+            call_bytes / t / 1e9
+        );
+    }
     let dn = tiled(&mut rng, GgmlType::Q2_0, ff, n_exp * h);
-    let call_bytes = (k_exp * h * dn.row_bytes) as f64;
-    let t = best_of(
-        &|p| {
-            for ids in &decode_ids {
-                moe_down_sum(
-                    &ctx, p, &mid1, &dn, ids, &exp_w, None, &out1, 1, k_exp, h,
-                )
-                .unwrap();
-            }
-        },
-        decode_ids.len(),
-    );
-    eprintln!(
-        "down Q2_0 decode m=1: {:7.1} us {:6.1} GB/s",
-        t * 1e6,
-        call_bytes / t / 1e9
-    );
+    let dn_nl = tiled(&mut rng, GgmlType::Iq4Nl, ff, n_exp * h);
 
     // Grouped verification: random experts a token out of `pool`, bucketed
     // once up front. A pool of all 64 experts gives mostly one-token tiles;
@@ -7260,23 +7275,26 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
                 bytes / t / 1e9
             );
         }
-        let bytes = (uniq * h * dn.row_bytes) as f64 / sets.len() as f64;
-        let t = best_of(
-            &|p| {
-                for (sorted, tiles, n_tiles, _) in &sets {
-                    moe_down_m4(
-                        &ctx, p, &midm, &dn, sorted, tiles, n_tiles, &downm, rows_k, h,
-                    )
-                    .unwrap();
-                }
-            },
-            sets.len(),
-        );
-        eprintln!(
-            "down Q2_0 m4 rows={rows} pool={pool}: {:7.1} us {:6.1} GB/s",
-            t * 1e6,
-            bytes / t / 1e9
-        );
+        for (dn_ty, w_dn) in [(GgmlType::Q2_0, &dn), (GgmlType::Iq4Nl, &dn_nl)] {
+            let bytes = (uniq * h * w_dn.row_bytes) as f64 / sets.len() as f64;
+            let t = best_of(
+                &|p| {
+                    for (sorted, tiles, n_tiles, _) in &sets {
+                        moe_down_m4(
+                            &ctx, p, &midm, w_dn, sorted, tiles, n_tiles, &downm,
+                            rows_k, h,
+                        )
+                        .unwrap();
+                    }
+                },
+                sets.len(),
+            );
+            eprintln!(
+                "down {dn_ty:?} m4 rows={rows} pool={pool}: {:7.1} us {:6.1} GB/s",
+                t * 1e6,
+                bytes / t / 1e9
+            );
+        }
     }
 }
 

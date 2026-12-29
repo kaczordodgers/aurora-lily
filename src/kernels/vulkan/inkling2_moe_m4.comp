@@ -72,7 +72,8 @@
     defined(KERNEL_inkling2_moe_gu_m4_q6_k)
 #define INKLING2_NEEDS_QUANT
 #endif
-#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs)
+#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs) || \
+    defined(KERNEL_inkling2_moe_down_m4_iq4_nl)
 #define LILY_PRECISE_ISOLATED
 #endif
 #if defined(KERNEL_inkling2_moe_down_m4_bf16) || \
@@ -677,8 +678,6 @@ void main() {
 #define DM4_TYPE GLM53_Q5_K
 #elif defined(KERNEL_inkling2_moe_down_m4_q6_k)
 #define DM4_TYPE GLM53_Q6_K
-#elif defined(KERNEL_inkling2_moe_down_m4_iq4_nl)
-#define DM4_TYPE GLM53_IQ4_NL
 #elif defined(KERNEL_inkling2_moe_down_m4_iq2_s)
 #define DM4_TYPE GLM53_IQ2_S
 #elif defined(KERNEL_inkling2_moe_down_m4_mxfp4)
@@ -1140,6 +1139,120 @@ void main() {
     [[unroll]] for (uint m = 0u; m < 8u; m++) {
         if (m < cnt) {
             [[unroll]] for (uint i = 0u; i < DM4Q2_RM; i++) {
+                float v = a[m][i];
+                v += subgroupShuffleXor(v, 2u);
+                v += subgroupShuffleXor(v, 1u);
+                if (lane_t == 0u && n0 + i < H) F32(arg(5)).v[rks[m] * H + n0 + i] = v;
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// IQ4_NL grouped down projection. 64 output rows a workgroup (matching
+// down_m4_groups): 4 subgroups (128 threads), 8 lane groups/subgroup, 4 lanes
+// per row group over tasks (36 / 4 = 9 exact steps at KK = 1152), and 2
+// adjacent rows/lane group. Each lane decodes its 2 rows' 32-value IQ4_NL
+// blocks once into FP16 (all 16 kvalues_iq4nl integers are exact in FP16) and
+// reuses them across all tokens in the tile, using the same vec4 reduction
+// order as inkling2_moe_down_sum_iq4_nl so every token is bit-identical across
+// tile widths 1..=8.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_inkling2_moe_down_m4_iq4_nl)
+#define DM4NL_RM 2u
+shared float16_t dm4_nl_kv[16];
+vec4 dm4_nl_fma4(vec4 a, vec4 b, vec4 c) {
+    precise vec4 r = fma(a, b, c);
+    return r;
+}
+float dm4_nl_fma(float a, float b, float c) {
+    precise float r = fma(a, b, c);
+    return r;
+}
+f16vec4 dm4_nl_kv4(uint w) {
+    return f16vec4(
+        dm4_nl_kv[w & 15u],
+        dm4_nl_kv[(w >> 8u) & 15u],
+        dm4_nl_kv[(w >> 16u) & 15u],
+        dm4_nl_kv[(w >> 24u) & 15u]
+    );
+}
+void main() {
+    if (gl_LocalInvocationIndex < 16u) {
+        dm4_nl_kv[gl_LocalInvocationIndex] = float16_t(glm53_iq4nl_value(gl_LocalInvocationIndex));
+    }
+    barrier();
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= U32(arg(4)).v[0]) return;
+    const uvec4 tile = U32x4(arg(3)).v[tile_id];
+    const uint e = tile.x;
+    const uint start = tile.y;
+    const uint cnt = min(tile.z, 8u);
+    const uint H = arg_u32(6);
+    const uint KK = arg_u32(7);
+    const uint row_bytes = arg_u32(8);
+    const uint tasks = KK >> 5u;
+    if (cnt == 0u || H == 0u || tasks == 0u) return;
+    const uint lane_t = gl_SubgroupInvocationID & 3u;
+    const uint n0 = gl_WorkGroupID.x * 64u
+                  + (gl_SubgroupID * 8u + (gl_SubgroupInvocationID >> 2u)) * DM4NL_RM;
+    uint64_t w_row[DM4NL_RM];
+    [[unroll]] for (uint i = 0u; i < DM4NL_RM; i++) {
+        w_row[i] = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(min(n0 + i, H - 1u)))
+                 * uint64_t(row_bytes);
+    }
+    uint rks[8];
+    [[unroll]] for (uint m = 0u; m < 8u; m++) rks[m] = U32(arg(2)).v[start + min(m, cnt - 1u)];
+    const uint64_t x_base = arg(0);
+    float a[8][DM4NL_RM];
+    [[unroll]] for (uint m = 0u; m < 8u; m++) {
+        [[unroll]] for (uint i = 0u; i < DM4NL_RM; i++) a[m][i] = 0.0;
+    }
+    for (uint t0 = 0u; t0 < tasks; t0 += 4u) {
+        const uint t = t0 + lane_t;
+        const uint tr = min(t, tasks - 1u);
+        float d[DM4NL_RM];
+        f16vec4 wlo[DM4NL_RM][4];
+        f16vec4 whi[DM4NL_RM][4];
+        [[unroll]] for (uint i = 0u; i < DM4NL_RM; i++) {
+            const uint64_t b = w_row[i] + uint64_t(tr) * 18u;
+            const float scale = glm53_h2f(uint(U16(b).v[0]));
+            d[i] = mix(0.0, scale, t < tasks);
+            const u16vec4 lo = I2U16x4(b + 2u).v[0];
+            const u16vec4 hi = I2U16x4(b + 10u).v[0];
+            const uvec4 q = uvec4(pack32(lo.xy), pack32(lo.zw), pack32(hi.xy), pack32(hi.zw));
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                wlo[i][c] = dm4_nl_kv4(q[c]);
+                whi[i][c] = dm4_nl_kv4(q[c] >> 4u);
+            }
+        }
+        [[unroll]] for (uint m = 0u; m < 8u; m++) {
+            if (m < cnt) {
+                const uint64_t xt = x_base + (uint64_t(rks[m]) * uint64_t(KK) + uint64_t(tr) * 32u) * 4u;
+                vec4 sv[DM4NL_RM];
+                [[unroll]] for (uint i = 0u; i < DM4NL_RM; i++) sv[i] = vec4(0.0);
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    const vec4 xv = I2ROF32x4(xt + 16u * c).v[0];
+                    [[unroll]] for (uint i = 0u; i < DM4NL_RM; i++) {
+                        sv[i] = dm4_nl_fma4(vec4(wlo[i][c]), xv, sv[i]);
+                    }
+                }
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    const vec4 xv = I2ROF32x4(xt + 64u + 16u * c).v[0];
+                    [[unroll]] for (uint i = 0u; i < DM4NL_RM; i++) {
+                        sv[i] = dm4_nl_fma4(vec4(whi[i][c]), xv, sv[i]);
+                    }
+                }
+                [[unroll]] for (uint i = 0u; i < DM4NL_RM; i++) {
+                    a[m][i] = dm4_nl_fma(d[i], (sv[i].x + sv[i].y) + (sv[i].z + sv[i].w), a[m][i]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < 8u; m++) {
+        if (m < cnt) {
+            [[unroll]] for (uint i = 0u; i < DM4NL_RM; i++) {
                 float v = a[m][i];
                 v += subgroupShuffleXor(v, 2u);
                 v += subgroupShuffleXor(v, 1u);

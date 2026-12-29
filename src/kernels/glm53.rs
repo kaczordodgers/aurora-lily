@@ -1239,11 +1239,25 @@ fn g16_gemv_wide(
         "g16_gemv_q6_k_m7",
         "g16_gemv_q6_k_m8",
     ];
+    const Q5_K: [&str; 4] = [
+        "g16_gemv_q5_k_m5",
+        "g16_gemv_q5_k_m6",
+        "g16_gemv_q5_k_m7",
+        "g16_gemv_q5_k_m8",
+    ];
+    const Q4_K: [&str; 4] = [
+        "g16_gemv_q4_k_m5",
+        "g16_gemv_q4_k_m6",
+        "g16_gemv_q4_k_m7",
+        "g16_gemv_q4_k_m8",
+    ];
     let (names, rows_per_tg) = match ty {
         GgmlType::Q8_0 if cols >= 1024 && cols.is_multiple_of(32) => {
             if max_rows >= 2048 { (Q8_0_R4, 64) } else { (Q8_0, 32) }
         }
         GgmlType::Q6K if cols.is_multiple_of(256) => (Q6_K, 32),
+        GgmlType::Q5K if cols.is_multiple_of(256) => (Q5_K, 32),
+        GgmlType::Q4K if cols.is_multiple_of(256) => (Q4_K, 64),
         _ => return None,
     };
     let GemvLayout { x_group, x_row_stride, .. } = layout;

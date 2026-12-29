@@ -149,7 +149,8 @@
     defined(KERNEL_inkling2_moe_q8_0)
 #define INKLING2_NEEDS_QUANT
 #endif
-#if defined(KERNEL_inkling2_moe_gu_situ_iq2_xxs)
+#if defined(KERNEL_inkling2_moe_gu_situ_iq2_xxs) || \
+    defined(KERNEL_inkling2_moe_down_sum_iq4_nl)
 #define LILY_PRECISE_ISOLATED
 #endif
 #if defined(KERNEL_inkling2_embed_bf16) || \
@@ -1415,6 +1416,103 @@ void main() {
     [[unroll]] for (uint i = 0u; i < DSQ2_R; i++) acc[i] = subgroupAdd(acc[i]);
     if (gl_SubgroupInvocationID == 0u) {
         [[unroll]] for (uint i = 0u; i < DSQ2_R; i++) {
+            if (n_base + i < H) ds_store_out(r, n_base + i, H, acc[i]);
+        }
+    }
+}
+#elif defined(KERNEL_inkling2_moe_down_sum_iq4_nl)
+// IQ4_NL down + weighted sum: 4 subgroups (128 threads) x 2 adjacent rows/SG
+// = 8 rows/WG (matching h.div_ceil(8)). With K_exp = 8, 4 lanes/expert run
+// 36/4 = 9 exact tasks while sharing each vec4 activation load across 2 rows
+// and reading the 16-entry nonlinear table from shared memory.
+#define DSNL_R 2u
+shared float ds_nl_kv[16];
+vec4 ds_nl_fma4(vec4 a, vec4 b, vec4 c) {
+    precise vec4 r = fma(a, b, c);
+    return r;
+}
+float ds_nl_fma(float a, float b, float c) {
+    precise float r = fma(a, b, c);
+    return r;
+}
+vec4 ds_nl_kv4(uint w) {
+    return vec4(
+        ds_nl_kv[w & 15u],
+        ds_nl_kv[(w >> 8u) & 15u],
+        ds_nl_kv[(w >> 16u) & 15u],
+        ds_nl_kv[(w >> 24u) & 15u]
+    );
+}
+void main() {
+    if (gl_LocalInvocationIndex < 16u) {
+        ds_nl_kv[gl_LocalInvocationIndex] = glm53_iq4nl_value(gl_LocalInvocationIndex);
+    }
+    barrier();
+    const uint r = gl_WorkGroupID.x;
+    const uint H = arg_u32(12);
+    const uint KK = arg_u32(13);
+    const uint row_bytes = arg_u32(14);
+    const uint K_exp = arg_u32(15);
+    const uint has_scale = arg_u32(16);
+    if (H == 0u || KK < 32u || K_exp == 0u) return;
+    const uint n_base = gl_WorkGroupID.y * 8u + gl_SubgroupID * DSNL_R;
+    if (n_base >= H) return;
+    const uint tasks = KK >> 5u;
+    uint64_t row_off[DSNL_R];
+    [[unroll]] for (uint i = 0u; i < DSNL_R; i++) {
+        row_off[i] = uint64_t(min(n_base + i, H - 1u)) * uint64_t(row_bytes);
+    }
+    float acc[DSNL_R];
+    [[unroll]] for (uint i = 0u; i < DSNL_R; i++) acc[i] = 0.0;
+    const bool eight = K_exp == 8u;
+    const uint k_lo = eight ? gl_SubgroupInvocationID >> 2u : 0u;
+    const uint k_end = eight ? k_lo + 1u : K_exp;
+    const uint lane_t = eight ? gl_SubgroupInvocationID & 3u : gl_SubgroupInvocationID;
+    const uint t_step = eight ? 4u : 32u;
+    for (uint k = k_lo; k < k_end; k++) {
+        const uint rk = r * K_exp + k;
+        const uint e = U32(arg(2)).v[rk];
+        float wk = F32(arg(3)).v[rk];
+        if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
+        else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
+        const uint64_t w_exp = arg(1) + uint64_t(e) * uint64_t(H) * uint64_t(row_bytes);
+        const uint64_t x_row = arg(0) + uint64_t(rk) * uint64_t(KK) * 4u;
+        float ka[DSNL_R];
+        [[unroll]] for (uint i = 0u; i < DSNL_R; i++) ka[i] = 0.0;
+        for (uint t0 = 0u; t0 < tasks; t0 += t_step) {
+            const uint t = t0 + lane_t;
+            const uint tr = min(t, tasks - 1u);
+            const uint64_t xt = x_row + uint64_t(tr) * 128u;
+            const uint64_t blk = w_exp + uint64_t(tr) * 18u;
+            float d_r[DSNL_R];
+            uvec4 q_r[DSNL_R];
+            vec4 sv[DSNL_R];
+            [[unroll]] for (uint i = 0u; i < DSNL_R; i++) {
+                const uint64_t b = blk + row_off[i];
+                const float scale = glm53_h2f(uint(U16(b).v[0]));
+                d_r[i] = mix(0.0, scale, t < tasks);
+                const u16vec4 lo = I2U16x4(b + 2u).v[0];
+                const u16vec4 hi = I2U16x4(b + 10u).v[0];
+                q_r[i] = uvec4(pack32(lo.xy), pack32(lo.zw), pack32(hi.xy), pack32(hi.zw));
+                sv[i] = vec4(0.0);
+            }
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    const vec4 xv = I2ROF32x4(xt + 64u * h + 16u * c).v[0];
+                    [[unroll]] for (uint i = 0u; i < DSNL_R; i++) {
+                        sv[i] = ds_nl_fma4(ds_nl_kv4(q_r[i][c] >> (4u * h)), xv, sv[i]);
+                    }
+                }
+            }
+            [[unroll]] for (uint i = 0u; i < DSNL_R; i++) {
+                ka[i] = ds_nl_fma(d_r[i], (sv[i].x + sv[i].y) + (sv[i].z + sv[i].w), ka[i]);
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < DSNL_R; i++) acc[i] = fma(wk, ka[i], acc[i]);
+    }
+    [[unroll]] for (uint i = 0u; i < DSNL_R; i++) acc[i] = subgroupAdd(acc[i]);
+    if (gl_SubgroupInvocationID == 0u) {
+        [[unroll]] for (uint i = 0u; i < DSNL_R; i++) {
             if (n_base + i < H) ds_store_out(r, n_base + i, H, acc[i]);
         }
     }

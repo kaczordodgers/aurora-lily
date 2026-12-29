@@ -9657,7 +9657,12 @@ fn iq4_xs_gemv_sets_groups_and_chunked_fallback_match_cpu() {
 fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(0x0816_0008);
-    for (ty, tag) in [(GgmlType::Q8_0, "q8_0"), (GgmlType::Q6K, "q6_k")] {
+    for (ty, tag) in [
+        (GgmlType::Q8_0, "q8_0"),
+        (GgmlType::Q6K, "q6_k"),
+        (GgmlType::Q5K, "q5_k"),
+        (GgmlType::Q4K, "q4_k"),
+    ] {
         assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS_WIDE, "{ty:?}");
         for (k, n) in [
             (2304usize, 2047usize),
@@ -9678,7 +9683,7 @@ fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
             let layout = GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
             // Keep the F32 baseline independent of the raw Q6_K threshold.
             // The standard dispatch below can select BF16 even at m = 1.
-            let mode = if ty == GgmlType::Q6K {
+            let mode = if matches!(ty, GgmlType::Q6K | GgmlType::Q5K | GgmlType::Q4K) {
                 GemvMode::WideVerify
             } else {
                 GemvMode::Standard
@@ -9700,7 +9705,7 @@ fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
                 // Raw Q6_K uses exact integer weights and BF16 activations.
                 // Check that contract independently, then exercise the F32
                 // verification path on the very same inputs and tolerance.
-                if ty == GgmlType::Q6K
+                if matches!(ty, GgmlType::Q6K | GgmlType::Q5K | GgmlType::Q4K)
                     && cmat_kquant_raw_partition(
                         &ctx,
                         &w,
@@ -9755,6 +9760,8 @@ fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
                     let (r4, rows_per_tg) =
                         if ty == GgmlType::Q8_0 && m > 4 && n >= 2048 {
                             ("r4_", 64)
+                        } else if ty == GgmlType::Q4K {
+                            ("", 64)
                         } else {
                             ("", 32)
                         };
